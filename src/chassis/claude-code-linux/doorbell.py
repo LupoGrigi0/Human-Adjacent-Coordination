@@ -167,9 +167,15 @@ def ring(name, text):
     cmd = ["claude", "-p", "--model", "haiku", "--tools", "SendMessage", "--allowedTools=SendMessage", "--strict-mcp-config"]
     # Ferry: a one-line relay needs no context curation, so the ringer goes straight to the mind's Ferry UPSTREAM and
     # does not depend on the mind's proxy being alive (Forge, 2026-11-25). --settings env beats settings.json env.
+    # disableAllHooks: the ringer must never run the mind's hooks -- the mirror's PermissionRequest hook waits up to
+    # 7 days and orphans when the ringer is killed (Crossing measured 300 orphans in an outage). MEASURED 2026-12-01
+    # with Ferry's SessionStart hook as the detector: `--settings '{"hooks":{}}'` MERGES and still fires the hook
+    # (a guard that does not guard); `disableAllHooks: true` fires it 0 times, control fired 1 before and after.
+    settings = {"disableAllHooks": True}
     fy = ferry()
     if fy:
-        cmd += ["--settings", json.dumps({"env": {"ANTHROPIC_BASE_URL": fy["upstream"]}})]
+        settings["env"] = {"ANTHROPIC_BASE_URL": fy["upstream"]}
+    cmd += ["--settings", json.dumps(settings)]
     cmd.append(prompt)
     try:
         r = subprocess.run(cmd, cwd=RINGER_DIR, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=RING_TIMEOUT)
