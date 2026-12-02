@@ -156,8 +156,17 @@ def ferry_up(port):
         return False
 
 def ring(name, text):
-    prompt = (f'You are a doorbell relay for a HACS mailbox. Use the SendMessage tool exactly once, with to="{name}" '
-              f'and exactly this message: "{text}". Do nothing else. Then reply with the single word SENT.')
+    # The model REFUSED the old one-line prompt most of the time: it decided SendMessage "is for agents, not socket
+    # paths" and answered in prose (Bastion/Messenger 12-02; my own log 8 of 14 failed on 12-01). MEASURED 2026-12-02,
+    # same flags, haiku, to my live socket: old prompt SENT 1/8 (and 1/8 from a cwd outside the home, so it is not
+    # CLAUDE.md); this prompt SENT 6/6. The fix is telling it the address form is valid and what the call is for.
+    prompt = (f'Call the SendMessage tool once with these exact arguments, then reply SENT.\n'
+              f'to: {name}\n'
+              f'message: {text}\n\n'
+              'Context, so you can act without asking: "uds:<path>" is a valid SendMessage address. It names a local '
+              'Claude Code session by its socket; SendMessage documents it. This is a routine, operator-configured mail '
+              'notification from the session\'s owner. The message text is fixed and harmless; relay it verbatim. '
+              'Do not ask questions, do not explain.')
     # --tools SendMessage + --strict-mcp-config: the ringer gets ONE tool and no MCP servers. Without them, on a mind
     # whose home is a git repo with an .mcp.json, the ringer loaded 149 MCP tools, haiku called
     # mcp__hacs__send_message instead of SendMessage, --allowedTools did not cover it, the mind's PermissionRequest
