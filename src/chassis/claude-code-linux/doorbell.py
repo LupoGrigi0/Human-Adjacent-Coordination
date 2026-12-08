@@ -25,6 +25,13 @@ HOME = os.path.expanduser("~")
 STATE = os.path.join(HOME, ".hacs-doorbell"); os.makedirs(STATE, exist_ok=True)
 SEEN = os.path.join(STATE, "rung-ids.json")
 RINGER_DIR = os.path.join(HOME, ".hacs-ringer"); os.makedirs(RINGER_DIR, exist_ok=True)
+# EMAIL (Cairn, 2026-12-08). The hub's email driver only notifies minds whose identity says chassis=claude-code-channel,
+# and on v2 that push has nowhere to land -- so a v2 mind was NOT woken by email at all (found writing Axiom's runbook;
+# she and Paula talk by email). The doorbell now also watches the mind's own maildir and rings for new files. It reads
+# only the From: header (first 4 KB), never the body -- the ring carries sender + path, the mind reads the letter itself.
+# On by default when ~/mail/new is readable; DOORBELL_MAILDIR overrides the path, DOORBELL_MAILDIR=off disables.
+MAILDIR = os.environ.get("DOORBELL_MAILDIR") or os.path.join(HOME, "mail", "new")
+MAIL_SEEN = os.path.join(STATE, "rung-mail.json")
 
 def log(m):
     with open(os.path.join(STATE, "doorbell.log"), "a") as f: f.write(f"[{datetime.now(timezone.utc).isoformat()}] {m}\n")
@@ -155,6 +162,23 @@ def ferry_up(port):
     except Exception:
         return False
 
+def mail_new():
+    """Filenames in the maildir's new/ -- or None when it cannot look (absent, unreadable, or disabled).
+    None is never "no mail": the caller holds and says so, rather than baselining an empty view."""
+    if MAILDIR == "off": return None
+    try: return sorted(n for n in os.listdir(MAILDIR) if not n.startswith("."))
+    except OSError: return None
+
+def mail_from(name):
+    try:
+        with open(os.path.join(MAILDIR, name), "rb") as fh: head = fh.read(4096).decode("utf-8", "replace")
+    except OSError: return "unknown sender"
+    for line in head.splitlines():
+        if not line.strip(): break                       # end of headers
+        if line.lower().startswith("from:"):
+            return " ".join(line[5:].split())[:120] or "unknown sender"
+    return "unknown sender"
+
 def ring(name, text):
     # The model REFUSED the old one-line prompt most of the time: it decided SendMessage "is for agents, not socket
     # paths" and answered in prose (Bastion/Messenger 12-02; my own log 8 of 14 failed on 12-01). MEASURED 2026-12-02,
@@ -215,6 +239,8 @@ def main():
     log(f"instance validated: {valid}")
     armed_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     ferry_alerted = False
+    mail_seen = set(json.load(open(MAIL_SEEN))) if os.path.isfile(MAIL_SEEN) else None
+    mail_watch_logged = None
     while True:
         ok, total, note = True, 0, "quiet"
         fy = ferry()
@@ -288,6 +314,30 @@ def main():
         except Exception as e:
             ok, total, note = False, -1, f"could not look: {type(e).__name__}"
             log(f"poll error: {type(e).__name__}: {e}")
+        # --- email: the mind's own maildir ---
+        files = mail_new()
+        if (files is not None) != mail_watch_logged:
+            mail_watch_logged = files is not None
+            log(f"email watch: {'ON' if files is not None else 'OFF/could-not-look'} ({MAILDIR})")
+        if files is not None:
+            if mail_seen is None:                        # first look: don't ring for the past
+                mail_seen = set(files); json.dump(sorted(mail_seen), open(MAIL_SEEN, "w"))
+                log(f"email baseline: {len(mail_seen)} existing file(s), not rung")
+            new_mail = [n for n in files if n not in mail_seen]
+            if new_mail:
+                state, address, _ = locate(ident, target)
+                if state != "running":
+                    log(f"{len(new_mail)} new email(s), mind {state} -- holding (they wait in the maildir)")
+                    note = f"{note}; holding {len(new_mail)} email(s)"
+                else:
+                    senders = ", ".join(sorted({mail_from(n) for n in new_mail}))
+                    text = (f"[doorbell] email: {len(new_mail)} new message(s) from {senders}. "
+                            f"Read with: cat {MAILDIR}/<file>  (files: {' '.join(new_mail)}). Answering is your choice.")
+                    if ring(address, text):
+                        mail_seen.update(new_mail); json.dump(sorted(mail_seen), open(MAIL_SEEN, "w"))
+                        log(f"RANG for email {new_mail}"); note = f"{note}; rang {len(new_mail)} email(s)"
+                    else:
+                        log("email ring not confirmed -- will retry next cycle")
         if ferry_down: note = f"FERRY DOWN (port {fy['port']}); {note}"
         beat(iid, armed_at, ok, total, note, valid)
         time.sleep(POLL)
