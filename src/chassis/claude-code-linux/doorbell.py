@@ -151,7 +151,17 @@ def ferry():
     except Exception:
         return None
     if not f.get("port"): return None
-    return {"port": int(f["port"]), "upstream": f.get("upstream") or "https://api.anthropic.com"}
+    kf = f.get("upstream_key_file") or ""
+    return {"port": int(f["port"]), "upstream": f.get("upstream") or "https://api.anthropic.com",
+            "key_file": os.path.expanduser(str(kf)) if kf else ""}
+
+def ringer_model():
+    """preferences.json "doorbell": {"ringer_model": ...} (Lupo, 2026-12-09), else "haiku" -- the model the ringer
+    prompt was measured on (6/6). A mind on a non-Anthropic upstream must set it (an OpenRouter id for a Claude Haiku,
+    or another model measured with an n-trial first): "haiku" is not a model name OpenRouter knows."""
+    try: m = (json.load(open(os.path.join(HOME, "preferences.json"))).get("doorbell") or {}).get("ringer_model")
+    except Exception: m = None
+    return str(m) if m else "haiku"
 
 def ferry_up(port):
     """True / False from the proxy's own /health (Forge, 2026-11-25: a dead proxy hangs every claude -p for the
@@ -197,7 +207,7 @@ def ring(name, text):
     # hook held the request for the web panel, and the ring hung to the timeout (Cairn, 2026-11-25, reproduced both
     # ways: old flags hung; these rang in 14 s). Same bug as the web bridge relay (claude-session-mirror cf7d06d).
     # NOT --bare: it never reads OAuth, which would break every Anthropic-login mind's ringer.
-    cmd = ["claude", "-p", "--model", "haiku", "--tools", "SendMessage", "--allowedTools=SendMessage", "--strict-mcp-config"]
+    cmd = ["claude", "-p", "--model", ringer_model(), "--tools", "SendMessage", "--allowedTools=SendMessage", "--strict-mcp-config"]
     # Ferry: a one-line relay needs no context curation, so the ringer goes straight to the mind's Ferry UPSTREAM and
     # does not depend on the mind's proxy being alive (Forge, 2026-11-25). --settings env beats settings.json env.
     # disableAllHooks: the ringer must never run the mind's hooks -- the mirror's PermissionRequest hook waits up to
@@ -205,13 +215,26 @@ def ring(name, text):
     # with Ferry's SessionStart hook as the detector: `--settings '{"hooks":{}}'` MERGES and still fires the hook
     # (a guard that does not guard); `disableAllHooks: true` fires it 0 times, control fired 1 before and after.
     settings = {"disableAllHooks": True}
+    env = None
     fy = ferry()
     if fy:
         settings["env"] = {"ANTHROPIC_BASE_URL": fy["upstream"]}
+        # OpenRouter (Lupo's gate, 2026-12-09): Ferry holds the mind's own key (ferry.upstream_key_file, Crossing
+        # 678ae4d). The ringer skips Ferry, so it reads the SAME file and passes the key in its own PROCESS ENV only --
+        # never argv (visible in ps), never settings.json, never any mind's context. Same refusals as Ferry:
+        # named-but-unreadable or empty means DON'T RING (no key, or the login's, would go to the wrong place).
+        if fy["key_file"]:
+            try: key = open(fy["key_file"]).read().strip()
+            except OSError as e:
+                log(f"ring REFUSED: ferry upstream_key_file cannot be read ({type(e).__name__}) -- not ringing without the key"); return False
+            if not key:
+                log("ring REFUSED: ferry upstream_key_file is EMPTY -- not ringing without the key"); return False
+            env = {k: v for k, v in os.environ.items() if not k.startswith("ANTHROPIC_")}
+            env["ANTHROPIC_AUTH_TOKEN"] = key
     cmd += ["--settings", json.dumps(settings)]
     cmd.append(prompt)
     try:
-        r = subprocess.run(cmd, cwd=RINGER_DIR, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=RING_TIMEOUT)
+        r = subprocess.run(cmd, cwd=RINGER_DIR, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=RING_TIMEOUT, env=env)
     except subprocess.TimeoutExpired:
         log(f"ring TIMED OUT after {RING_TIMEOUT}s -- the ringer hung (a held permission prompt? a dead upstream?)")
         return False
