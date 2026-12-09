@@ -259,9 +259,13 @@ p = os.path.expanduser("~/.hacs-identity")
 d = json.load(open(p)) if os.path.exists(p) else {}
 before = dict(d)
 d.update({"instanceId": "INSTANCE", "sessionId": os.environ["CLAUDE_CODE_SESSION_ID"], "sessionName": "INSTANCE", "channelPort": BRIDGE_PORT})
+# v2 is hub-LEGACY: drop a v1 "chassis" (kept in .v1-bak). Left in, the hub POSTs every event to
+# channelPort/broker-event -- now the bridge, which 404s: a retry every 60 s, forever (Messenger, from source).
+# The doorbell is the wake path for HACS mail AND email. (Flair found it on her crossing, 2026-12-09.)
+d.pop("chassis", None)
 json.dump(d, open(p, "w"), indent=1)
 print("kept:", sorted(k for k in before if k not in ("instanceId","sessionId","sessionName","channelPort")))
-print("chassis:", d.get("chassis", "(absent -> the hub registers this mind as LEGACY: no drain_events slots)"))
+print("chassis:", d.get("chassis", "(absent -> LEGACY, correct for v2)"))
 EOF
 git -C ~/claude-session-mirror log --oneline | grep -c cf7d06d   # must print 1 — the relay fix; without it typed messages can land in the HACS inbox
 cat ~/.hacs-identity    # confirm sessionId is a real UUID
