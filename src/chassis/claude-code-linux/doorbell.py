@@ -22,7 +22,14 @@ HUB = os.environ.get("HACS_URL", "https://smoothcurves.nexus/mcp")
 POLL = int(os.environ.get("DOORBELL_POLL_SEC", "60"))
 ALLOW_INTERACTIVE = os.environ.get("DOORBELL_ALLOW_INTERACTIVE") == "1"   # pre-crossing test only
 HOME = os.path.expanduser("~")
+# Owner-only (Flair via Bastion, 2026-12-10): the log now carries email SENDERS and filenames (Paula's address on Axiom).
+# umask covers every file this process creates; the chmods tighten what earlier versions left 0644/0755 -- the same
+# rule Ferry adopted (dc9e998). File permissions are plain hygiene, not a bespoke auth guard.
+os.umask(0o077)
 STATE = os.path.join(HOME, ".hacs-doorbell"); os.makedirs(STATE, exist_ok=True)
+for _p in [STATE] + [os.path.join(STATE, _n) for _n in os.listdir(STATE)]:
+    try: os.chmod(_p, 0o700 if os.path.isdir(_p) else 0o600)
+    except OSError: pass
 SEEN = os.path.join(STATE, "rung-ids.json")
 RINGER_DIR = os.path.join(HOME, ".hacs-ringer"); os.makedirs(RINGER_DIR, exist_ok=True)
 # EMAIL (Cairn, 2026-12-08). The hub's email driver only notifies minds whose identity says chassis=claude-code-channel,
