@@ -227,8 +227,10 @@ ls /tmp/cc-socks*/         # a <session-pid>.sock must exist — the bridge and 
 that does not exist.
 **⚠ FIRST-CROSS GOTCHA (hits every mind once).** The very first v2 resume auto-renames the session to
 something nonsensical — *"session recovery handoff"*, *"project handoff documentation"* — so BOTH
-`attach.sh` (which looks up by INSTANCE id) and any name check fail. **Attach by UUID instead:**
-`claude attach <SESSION_UUID>`, then `/rename INSTANCE` from inside, then re-check. The operator must type
+`attach.sh` (which looks up by INSTANCE id) and any name check fail. **Attach by the SHORT id instead** (the first
+8 characters of the UUID, exactly as `claude agents` lists it): `claude attach <first 8 of SESSION_UUID>`, or pick it
+from the bare `claude agents` picker. Then `/rename INSTANCE` from inside, then re-check. ⚠ The FULL UUID was refused
+("no agent by that ID") on Hark's teleport, 2026-12-13, so don't paste the long form. The operator must type
 `/rename` — a `--bg` mind cannot issue a slash-command to itself. (Verified on Cairn, 2026-11-16: resumed
 as *"session recovery handoff"*; attach-by-name failed, attach-by-UUID worked.)
 **Root exception (Bastion only):** a root mind has `id -un` = `root` and `$HOME` = `/root`, so the
