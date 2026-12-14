@@ -304,12 +304,17 @@ def main():
             # dispatches a push when a slot is idle, so polling alone leaves the mind deaf on push for good (Cairn +
             # Messenger, 2026-10-09). drain_events acknowledges; it does not delete mail (measured on Forge-ba0e).
             # A failed drain is logged loudly but is NOT a poll failure: the pull path above still heard.
-            try:
-                d = call("drain_events", {"instanceId": iid})
-                if not d.get("success"):
-                    log(f"WARN drain_events not successful: {str(d)[:160]}")
-            except Exception as e:
-                log(f"WARN drain_events failed: {type(e).__name__}: {e}")
+            # PER CHANNEL, never bare (Messenger, 2026-12-14): a channel-less drain cleared EVERY channel, telegram
+            # included, and the doorbell never rang for those, so a telegram to a chassis mind was silently eaten.
+            # hacs is rung from list_my_messages above; email from the maildir watch below. Both are safe to ack here.
+            # telegram is NOT drained here: it is peeked, rung, and acked only after the ring confirms (below).
+            for ch in ("hacs", "email"):
+                try:
+                    d = call("drain_events", {"instanceId": iid, "channel": ch})
+                    if not d.get("success"):
+                        log(f"WARN drain_events({ch}) not successful: {str(d)[:160]}")
+                except Exception as e:
+                    log(f"WARN drain_events({ch}) failed: {type(e).__name__}: {e}")
             if seen is None:                                 # first run: don't ring for the past
                 seen = set(ids); json.dump(sorted(seen), open(SEEN, "w")); log(f"baseline: {len(seen)} existing message(s), not rung")
             new = [m for m in msgs if m["id"] not in seen]
@@ -348,6 +353,25 @@ def main():
         except Exception as e:
             ok, total, note = False, -1, f"could not look: {type(e).__name__}"
             log(f"poll error: {type(e).__name__}: {e}")
+        # --- telegram: hub event slots (only minds the telegram driver serves have any) ---
+        try:
+            tg = (call("drain_events", {"instanceId": iid, "channel": "telegram", "peek": True}).get("events") or {}).get("telegram") or {}
+            n = sum(int(v.get("count") or 0) for v in tg.values() if isinstance(v, dict))
+            if n:
+                state, address, _ = locate(ident, target)
+                if state != "running":
+                    log(f"{n} telegram event(s), mind {state} -- holding (slots stay until rung)")
+                else:
+                    refs = [r for v in tg.values() if isinstance(v, dict) for r in (v.get("refs") or [])]
+                    text = (f"[doorbell] telegram: {n} new message(s) from {', '.join(sorted(tg))}. "
+                            f"Read with: read_message refs {' '.join(map(str, refs))}. Answering is your choice.")
+                    if ring(address, text):
+                        call("drain_events", {"instanceId": iid, "channel": "telegram"})   # ack only after the ring
+                        log(f"RANG for telegram ({n})"); note = f"{note}; rang {n} telegram"
+                    else:
+                        log("telegram ring not confirmed -- will retry next cycle (slots kept)")
+        except Exception as e:
+            log(f"WARN telegram peek failed: {type(e).__name__}: {e}")
         # --- email: the mind's own maildir ---
         files = mail_new()
         if (files is not None) != mail_watch_logged:
