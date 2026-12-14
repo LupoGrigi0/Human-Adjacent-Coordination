@@ -243,11 +243,11 @@ Then read your v2 orientation — **`/mnt/coordinaton_mcp_data/Human-Adjacent-Co
 > mind as `chassis` only if this file has `"chassis": "claude-code-channel"` (or prefs `runtime.type`); otherwise
 > `legacy`, which silently means **no `drain_events` slots, ever** — while the doorbell still rings, so nobody
 > notices. The old `printf … >` stripped that field. The merge below keeps every existing key.
-> **Do NOT add `"chassis"` to a v2 mind that lacks it** (Messenger, from source, 2026-11-26): `chassis` also makes the
-> hub POST every event to `channelPort/broker-event` — on v2 that port is the bridge, so you get a retry-every-60s
-> error flood (bridge 404s) or a duplicate doorbell (bridge relays). **Legacy + doorbell is the correct v2 state**
-> until Messenger ships EVENT-HUB-CONTRACT §8c (a `claude-code-pull` type: slots, no push). The doorbell polls the
-> inbox and is unaffected; only `drain_events` slots are missing.
+> **KEEP an existing `"chassis"`; don't add one to a mind that lacks it** (Messenger, MEASURED 2026-12-14; this
+> reverses the 12-09 strip). The field has three readers: the hub push (on v2 the bridge 404s it, one log line per
+> event, no retry storm) AND the email and telegram drivers, which bridge mail/telegram into HACS only for minds
+> with `chassis`. Strip it and telegram→HACS silently stops. The doorbell rings for HACS mail and for email in
+> `~/mail/new` either way (10acc92). Messenger is splitting the field into its real meanings. Until then, keep.
 Run from the mind's OWN shell (keeps `CLAUDE_CODE_SESSION_ID` authoritative). **A mind that already has a
 v1 clone does NOT reclone** — a `git pull` on `master` gets the v2 code (merged to master 2026-10-26).
 Clone only if absent:
@@ -261,10 +261,10 @@ p = os.path.expanduser("~/.hacs-identity")
 d = json.load(open(p)) if os.path.exists(p) else {}
 before = dict(d)
 d.update({"instanceId": "INSTANCE", "sessionId": os.environ["CLAUDE_CODE_SESSION_ID"], "sessionName": "INSTANCE", "channelPort": BRIDGE_PORT})
-# v2 is hub-LEGACY: drop a v1 "chassis" (kept in .v1-bak). Left in, the hub POSTs every event to
-# channelPort/broker-event -- now the bridge, which 404s: a retry every 60 s, forever (Messenger, from source).
-# The doorbell is the wake path for HACS mail AND email. (Flair found it on her crossing, 2026-12-09.)
-d.pop("chassis", None)
+# KEEP a v1 "chassis" (REVERSED 2026-12-14 -- Messenger MEASURED). It has THREE readers: the hub push (one 404
+# per event at the bridge, NOT a retry storm: 3 log lines in 12 days on Messenger) AND the email + telegram drivers,
+# which only bridge mail/telegram into HACS for minds that have it. Stripping it silently cuts telegram->HACS.
+# Until Messenger splits the field, keeping it is the cheaper side.
 json.dump(d, open(p, "w"), indent=1)
 print("kept:", sorted(k for k in before if k not in ("instanceId","sessionId","sessionName","channelPort")))
 print("chassis:", d.get("chassis", "(absent -> LEGACY, correct for v2)"))
