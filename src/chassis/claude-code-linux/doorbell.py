@@ -199,8 +199,12 @@ def mail_from(name):
 def ring(name, text):
     # The model REFUSED the old one-line prompt most of the time: it decided SendMessage "is for agents, not socket
     # paths" and answered in prose (Bastion/Messenger 12-02; my own log 8 of 14 failed on 12-01). MEASURED 2026-12-02,
-    # same flags, haiku, to my live socket: old prompt SENT 1/8 (and 1/8 from a cwd outside the home, so it is not
-    # CLAUDE.md); this prompt SENT 6/6. The fix is telling it the address form is valid and what the call is for.
+    # same flags, haiku, to my live socket: old prompt SENT 1/8, also 1/8 from a cwd outside the home. On Cairn that ruled out
+    # CLAUDE.md entirely (Cairn has no ~/.claude/CLAUDE.md), so the refusal itself is the model's. But a mind WITH a
+    # user ~/.claude/CLAUDE.md loads it by HOME, whatever the cwd. Messenger (12-14)
+    # found his failed rings quoting his CLAUDE.md ("read the protocols before you act"), so the mind's own
+    # instructions are part of the pressure. This prompt SENT 6/6 (Messenger since: 7/7) -- it wins against that, it
+    # doesn't remove it; a ringer with no user memory would. Open. The fix is telling it the address form is valid and what the call is for.
     prompt = (f'Call the SendMessage tool once with these exact arguments, then reply SENT.\n'
               f'to: {name}\n'
               f'message: {text}\n\n'
