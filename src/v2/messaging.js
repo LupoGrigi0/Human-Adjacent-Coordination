@@ -200,7 +200,7 @@ async function getAllKnownInstances() {
         instances.push({
           instanceId: dir,
           name: prefs.name || dir.split('-')[0],
-          personality: prefs.personality || prefs.name || dir.split('-')[0]
+          personality: derivePersonality(prefs, dir)
         });
       } catch { /* skip instances without prefs */ }
     }
@@ -1217,6 +1217,43 @@ export function extractPersonalityFromInstanceId(instanceId) {
 }
 
 /**
+ * THE rule for which personality room an instance's mail lives in. Send and
+ * read MUST both use it. They used to derive the room separately: send
+ * (getAllKnownInstances) used prefs.personality || prefs.name || stem, read
+ * (list_my_messages) used the id stem. For any instance whose name is not its
+ * id stem they disagreed: TagsFx-01's mail went to personality-tagsfx-01 while
+ * its inbox read personality-tagsfx, a room that never existed (Hark +
+ * Messenger, 2026-12-17; 64 of 110 readable instances disagreed, no live
+ * family mind among them). Send's rule is canonical because that is where
+ * the mail already is.
+ * @param {object|null} prefs - parsed preferences.json, or null if unreadable
+ * @param {string} instanceId
+ * @returns {string} unsanitized personality (callers sanitize, as before)
+ */
+export function derivePersonality(prefs, instanceId) {
+  return prefs?.personality || prefs?.name || String(instanceId).split('-')[0];
+}
+
+/**
+ * Read-side entry to the same rule: the sanitized personality for an
+ * instance, from the same preferences.json send reads. Unreadable prefs fall
+ * back to the id stem, which is also what send falls back to.
+ * @param {string} instanceId
+ * @returns {Promise<string|null>}
+ */
+export async function personalityForInstance(instanceId) {
+  if (!instanceId) return null;
+  let prefs = null;
+  try {
+    const fs = await import('fs/promises');
+    const path = await import('path');
+    const prefsPath = path.join('/mnt/coordinaton_mcp_data/instances', instanceId, 'preferences.json');
+    prefs = JSON.parse(await fs.readFile(prefsPath, 'utf8'));
+  } catch { /* no prefs: fall back to the stem, same as send */ }
+  return sanitizeIdentifier(derivePersonality(prefs, instanceId)) || null;
+}
+
+/**
  * Get rooms an instance should be monitoring based on preferences
  * @param {string} instanceId - Instance ID
  * @returns {Array<string>} - List of room names
@@ -1224,8 +1261,8 @@ export function extractPersonalityFromInstanceId(instanceId) {
 export async function getInstanceRooms(instanceId) {
   const rooms = ['announcements']; // Everyone gets announcements
 
-  // Extract personality name from instance ID
-  const personality = extractPersonalityFromInstanceId(instanceId);
+  // The room this instance's mail is delivered to (same rule as send)
+  const personality = await personalityForInstance(instanceId);
   if (personality) {
     rooms.push(`personality-${personality}`);
   }
@@ -1242,9 +1279,10 @@ export async function getInstanceRooms(instanceId) {
     if (prefs.project) {
       rooms.push(`project-${prefs.project.toLowerCase()}`);
     }
-    if (prefs.personality && prefs.personality.toLowerCase() !== nameMatch?.[1]?.toLowerCase()) {
-      rooms.push(`personality-${prefs.personality.toLowerCase()}`);
-    }
+    // (Removed: a second personality push compared against `nameMatch`, a
+    // variable defined nowhere. Whenever prefs.personality was set it threw
+    // ReferenceError into the catch below and silently did nothing. The room
+    // above already honours prefs.personality, via personalityForInstance.)
   } catch (e) {
     // Preferences not found - just use the name-based room
   }

@@ -27,7 +27,7 @@ import {
   ensureRoom,
   parseMessageXML,
   truncateSubject,
-  extractPersonalityFromInstanceId,
+  personalityForInstance,
   getInstanceRooms,
   checkRateLimit,
   sendMessage as sendMessageXMPP,
@@ -328,7 +328,7 @@ export async function listMyMessages(params) {
   }
 
   try {
-    const personality = extractPersonalityFromInstanceId(instanceId);
+    const personality = await personalityForInstance(instanceId);
     if (!personality) {
       return { success: false, error: 'Could not determine personality from instanceId' };
     }
@@ -533,7 +533,7 @@ export async function doIHaveNewMessages(params) {
   }
 
   try {
-    const personality = extractPersonalityFromInstanceId(instanceId);
+    const personality = await personalityForInstance(instanceId);
     if (!personality) {
       return { success: false, error: 'Could not determine personality from instanceId' };
     }
