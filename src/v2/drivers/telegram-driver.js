@@ -258,6 +258,25 @@ export async function start({ publish, dataRoot, stateDir, apiBase, outboundPort
     }
   }
 
+  async function isRegistered(id) {
+    for (const f of ['preferences.json', '.hacs-identity']) {
+      if (await fs.stat(path.join(instancesDir, id, f)).then(() => true, () => false)) return true;
+    }
+    return false;
+  }
+
+  // '' = no webhook (safe to poll), a URL = webhook-owned, null = could not look.
+  async function webhookUrl(token) {
+    try {
+      const res = await fetch(`${apiBase}/bot${token}/getWebhookInfo`, { signal: AbortSignal.timeout(10000) });
+      const body = await res.json().catch(() => null);
+      if (!res.ok || body?.ok !== true) return null;
+      return body.result?.url || '';
+    } catch {
+      return null;
+    }
+  }
+
   // Per-bot state, never tokens. Every field always present (null when none):
   // a field that appears only when set is one a reader has to already know about.
   function botStatus() {
@@ -300,11 +319,13 @@ export async function start({ publish, dataRoot, stateDir, apiBase, outboundPort
     const qualifying = new Set();
     for (const id of ids) {
       try {
-        const identity = JSON.parse(
-          await fs.readFile(path.join(instancesDir, id, '.hacs-identity'), 'utf8'));
-        if (identity?.chassis !== 'claude-code-channel') continue;
+        // Ownership = holding the bot token + being a registered instance. NOT
+        // chassis: that gate meant 'v1 local channel mind' and silently skipped
+        // every v2 mind without the tag (Flair, Cairn, Crossing, Zara on
+        // 2026-12-17). DESIGN-delivery-ownership, Messenger.
         const token = await readToken(path.join(instancesDir, id));
         if (!token) continue;
+        if (!(await isRegistered(id))) continue;
         if (openfangActive(id)) {              // double-poll guard
           if (bots.has(id)) logger.info(`[telegram-driver] openfang@${id} now active — yielding the bot`);
           continue;
@@ -314,6 +335,19 @@ export async function start({ publish, dataRoot, stateDir, apiBase, outboundPort
         if (existing) {
           existing.token = token;              // token rotation picked up live
         } else {
+          // getUpdates is consume-once per bot, and a webhook excludes polling
+          // entirely: assert we'd be the ONLY consumer before starting (Bastion,
+          // 2026-12-14). A webhook-owned bot is skipped, loudly, every discovery
+          // pass; a second POLLER shows up as 409s on the retry ladder.
+          const hook = await webhookUrl(token);
+          if (hook === null) {
+            logger.warn(`[telegram-driver] ${id}: could not check getWebhookInfo — not starting the poll this pass`);
+            continue;
+          }
+          if (hook) {
+            logger.error(`[telegram-driver] ${id}: bot has a webhook set — another consumer owns it; NOT polling`);
+            continue;
+          }
           const { offset, chats } = await loadState(id);
           if (bots.has(id)) continue; // re-check after await — never spawn a second loop
           const bot = { token, offset, chats: new Set(chats), active: true,
@@ -324,7 +358,9 @@ export async function start({ publish, dataRoot, stateDir, apiBase, outboundPort
           pollLoop(id, bot).catch((err) =>
             logger.error(`[telegram-driver] poll loop died for ${id}`, { error: err.message }));
         }
-      } catch { /* no identity file / not JSON → not a poll target */ }
+      } catch (err) {
+        logger.warn(`[telegram-driver] discovery skipped ${id}`, { error: err.message });
+      }
     }
 
     // Stopped qualifying (chassis changed, token gone, openfang took over).

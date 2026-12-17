@@ -1,8 +1,13 @@
 /**
  * HACS Email Driver — maildir watcher → hub publish
  *
- * Watches <dataRoot>/instances/<id>/mail/new/ for every instance whose
- * .hacs-identity declares chassis === 'claude-code-channel'. On a new
+ * Watches <dataRoot>/instances/<id>/mail/new/ for every REGISTERED instance
+ * that has one (a preferences.json or .hacs-identity in its dir). The maildir
+ * is the ownership proof: postfix only delivers there because Bastion's
+ * virtual_mailboxes routes the address to it. (This used to require
+ * chassis === 'claude-code-channel', which meant "v1 local channel mind", not
+ * "owns this mailbox": remote minds and every v2 mind without the tag were
+ * never bridged. DESIGN-delivery-ownership, Messenger 2026-12-17.) On a new
  * message file it parses the From header and publishes a THIN event:
  *   { target: <instanceId>, channel: 'email', from, ref: <absolute path> }
  * The body never leaves the maildir — the instance fetches it via the ref.
@@ -41,6 +46,15 @@ const HEADER_BYTES = 4096;           // only the first 4KB is read for From:
 export async function start({ publish, dataRoot, stateDir }) {
   const instancesDir = path.join(dataRoot, 'instances');
   const statePath = path.join(stateDir, 'email.json');
+  // Instances whose maildir this driver has ever watched. The first watch of a
+  // NEVER-watched maildir records what is already in new/ as seen without
+  // publishing it (a baseline, like the doorbell's first run): turning the
+  // ownership gate on found 428 unread files in 9 dormant or legacy maildirs,
+  // 387 in one. That mail stays in the maildir, readable; it just doesn't all
+  // ring at once. Seeded on first run with the chassis instances the old gate
+  // already watched, so THEY still catch mail that landed during a restart.
+  const baselinedPath = path.join(stateDir, 'email-baselined.json');
+  let baselined = null; // Set<instanceId>, loaded in loadBaselined()
 
   const seen = new Map();     // absolute path → first-seen epoch seconds
   const watched = new Map();  // instanceId → { dir, watcher }
@@ -60,6 +74,56 @@ export async function start({ publish, dataRoot, stateDir }) {
         path: statePath, error: err.message
       });
     }
+  }
+
+  async function loadBaselined(ids) {
+    try {
+      baselined = new Set(JSON.parse(await fs.readFile(baselinedPath, 'utf8')));
+      return;
+    } catch (err) {
+      if (err.code !== 'ENOENT') {
+        logger.warn('[email-driver] baselined-set unreadable — re-seeding from chassis', { error: err.message });
+      }
+    }
+    baselined = new Set();
+    for (const id of ids) {
+      try {
+        const identity = JSON.parse(await fs.readFile(path.join(instancesDir, id, '.hacs-identity'), 'utf8'));
+        if (identity?.chassis === 'claude-code-channel') baselined.add(id);
+      } catch { /* no identity: was never watched by the old gate */ }
+    }
+    logger.info(`[email-driver] baselined-set seeded from the old chassis gate: ${baselined.size} instance(s)`, { ids: [...baselined] });
+    await saveBaselined();
+  }
+
+  async function saveBaselined() {
+    try {
+      const tmp = `${baselinedPath}.tmp`;
+      await fs.writeFile(tmp, JSON.stringify([...baselined].sort(), null, 2));
+      await fs.rename(tmp, baselinedPath);
+    } catch (err) {
+      logger.error('[email-driver] baselined-set write failed', { error: err.message });
+    }
+  }
+
+  async function isRegistered(id) {
+    for (const f of ['preferences.json', '.hacs-identity']) {
+      if (await fs.stat(path.join(instancesDir, id, f)).then(() => true, () => false)) return true;
+    }
+    return false;
+  }
+
+  // First-ever watch of this instance's maildir: mark what's there as seen,
+  // publish nothing, and say how much was skipped.
+  async function baseline(instanceId, dir) {
+    let names = [];
+    try { names = await fs.readdir(dir); } catch { return; }
+    const now = Math.floor(Date.now() / 1000);
+    for (const n of names) seen.set(path.join(dir, n), now);
+    baselined.add(instanceId);
+    await saveState();
+    await saveBaselined();
+    logger.info(`[email-driver] baseline: ${instanceId} — ${names.length} existing message(s) left in the maildir, not published`);
   }
 
   function saveState() {
@@ -210,24 +274,26 @@ export async function start({ publish, dataRoot, stateDir }) {
       return;
     }
 
+    if (baselined === null) await loadBaselined(ids);
     const qualifying = new Set();
     for (const id of ids) {
       try {
-        const identity = JSON.parse(
-          await fs.readFile(path.join(instancesDir, id, '.hacs-identity'), 'utf8'));
-        if (identity?.chassis !== 'claude-code-channel') continue;
         const mailNew = path.join(instancesDir, id, 'mail', 'new');
         if (!(await fs.stat(mailNew).catch(() => null))?.isDirectory()) continue;
+        if (!(await isRegistered(id))) continue;   // a stray maildir is not a mind
         qualifying.add(id);
         if (!watched.has(id)) {
           logger.info(`[email-driver] watching: ${id}`, { dir: mailNew });
+          if (!baselined.has(id)) await baseline(id, mailNew); // never watched: don't publish the past
           await rescan(id, mailNew);   // catch mail that landed before this boot
           attachWatcher(id, mailNew);  // then go live
         }
-      } catch { /* no identity file / not JSON → not a watch target */ }
+      } catch (err) {
+        logger.warn(`[email-driver] discovery skipped ${id}`, { error: err.message });
+      }
     }
 
-    // Instances that stopped qualifying (chassis changed, dir removed).
+    // Instances that stopped qualifying (maildir removed, unregistered).
     for (const id of [...watched.keys()]) {
       if (!qualifying.has(id)) {
         logger.info(`[email-driver] unwatching: ${id}`);
