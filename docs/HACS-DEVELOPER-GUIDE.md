@@ -244,12 +244,31 @@ git push origin main
 
 ### 3. Automatic Deployment
 
-A **post-merge hook** automatically:
-1. Restarts the production server
-2. Verifies health
-3. Logs the deployment
+A push to `origin/main` fires a **GitHub webhook** (`webhook.service` → hook `hacs-deploy` in
+`/etc/webhook.conf` → `/usr/local/bin/hacs-deploy.sh`, runs as root), which:
+1. `git fetch origin main` + `git reset --hard origin/main` in the production checkout
+   (so any uncommitted edit there is wiped; never edit prod, edit your own clone in `~/repos/`)
+2. `systemctl restart mcp-coordination`, the hub (~1 min of 502s for every mind)
+3. Health-checks `https://localhost:3444/health`
 
-**You don't need to manually restart.** Just push and wait ~10 seconds.
+**Every push restarts the hub**, docs-only pushes included (a path-aware hook is on Bastion's list).
+So batch your pushes, and push nothing you wouldn't run live this minute.
+
+> **⚠ The webhook restarts ONLY the hub. `hacs-driver-host` is NOT restarted.** The email and
+> telegram drivers (`src/v2/drivers/`) keep running whatever code they started with until root runs
+> `systemctl restart hacs-driver-host`. It ran unrestarted from 2026-08-05 to 2026-12-17. A driver
+> fix pushed to main is **on disk, not live.** Ask Bastion for the restart, then verify the new code
+> is running: the telegram driver answers `GET http://127.0.0.1:21097/health` (per-bot state) since
+> the 409-retry change.
+>
+> Driver logs are **files**, not just journald, and readable without root:
+> `src/v2/drivers/logs/{driver-host,email-driver,telegram-driver}.log` (the logger resolves `logs/`
+> against the unit's WorkingDirectory). The journal keeps only ~3 days; these files go back to August.
+> The 409 bans that silenced four minds' Telegram for 1–2 months were sitting in
+> `telegram-driver.log` the whole time.
+
+(Corrected 2026-12-17 by Messenger: this section used to say "a post-merge hook". The mechanism
+is the webhook above, confirmed by Bastion.)
 
 ### 4. Verify Your Changes
 

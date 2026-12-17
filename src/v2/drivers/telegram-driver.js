@@ -45,6 +45,15 @@ const DISCOVERY_INTERVAL_MS = Math.max(1, Number(process.env.TELEGRAM_DISCOVERY_
 const POLL_TIMEOUT_S = 25;           // Telegram-side long-poll hold
 const FETCH_TIMEOUT_MS = 35000;      // client cap: poll hold + network margin
 const MAX_BACKOFF_MS = 60000;        // network-error backoff ceiling
+// 409 = someone else called getUpdates on this bot. That used to kill the loop
+// for the life of the process: four bots (Flair, Axiom 10-21; Messenger,
+// Genevieve 11-17) went silent for 1-2 months behind one ERROR line, because
+// the driver host was not restarted from Aug 5 to Dec 17. A 409 is usually a
+// one-off (a manual check, a script); retry on a long ladder instead, so a
+// transient conflict heals itself and a persistent one is LOUD, not dead.
+const CONFLICT_BACKOFF_MS = Math.max(1, Number(process.env.TELEGRAM_CONFLICT_BACKOFF_MS) || 60000); // first retry after a 409
+const MAX_CONFLICT_BACKOFF_MS = 1800000; // 30 min ceiling: polite to a real second consumer
+const STATUS_EVERY_MS = 1800000;        // periodic per-bot status line: silence must mean something
 const SAFE_ID = /^[A-Za-z0-9._-]+$/; // instance ids we'll pass to a shell
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -77,7 +86,7 @@ export async function start({ publish, dataRoot, stateDir, apiBase, outboundPort
   const instancesDir = path.join(dataRoot, 'instances');
 
   const bots = new Map();           // instanceId → {token, offset, chats:Set, active}
-  const banned = new Set();         // instanceIds 409'd — dead for this process lifetime
+  // (No permanent 409 ban any more: see CONFLICT_BACKOFF_MS.)
   const chatToInstance = new Map(); // chat_id string → instanceId
   let saveChain = Promise.resolve();
   let stopped = false;
@@ -213,30 +222,53 @@ export async function start({ publish, dataRoot, stateDir, apiBase, outboundPort
 
   async function pollLoop(id, bot) {
     let backoff = 1000;
+    let conflictBackoff = CONFLICT_BACKOFF_MS;
     while (!stopped && bot.active) {
       try {
         const res = await fetch(
           `${apiBase}/bot${bot.token}/getUpdates?timeout=${POLL_TIMEOUT_S}&offset=${bot.offset}`,
           { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
         if (res.status === 409) {
-          logger.error(`[telegram-driver] 409 CONFLICT for ${id} — another consumer owns this bot ` +
-            '(OpenFang or a second driver?) — backing off for session; loop is DEAD until restart');
-          banned.add(id);
-          bot.active = false;
-          return;
+          bot.state = 'conflict';
+          bot.conflicts += 1;
+          bot.lastError = { at: new Date().toISOString(), error: '409 conflict: another getUpdates consumer' };
+          logger.error(`[telegram-driver] 409 CONFLICT for ${id} — another consumer polled this bot ` +
+            `(OpenFang, a script, a manual getUpdates?) — conflict #${bot.conflicts}, retry in ${conflictBackoff / 1000}s`);
+          await sleep(conflictBackoff);
+          conflictBackoff = Math.min(conflictBackoff * 2, MAX_CONFLICT_BACKOFF_MS);
+          continue;
         }
         const body = await res.json().catch(() => null);
         if (!res.ok || body?.ok !== true) throw new Error(`getUpdates http ${res.status}: ${body?.description || 'bad body'}`);
         const clean = await processBatch(id, bot, body.result || []); // persists per update
         if (!clean) throw new Error('publish failure mid-batch');
-        backoff = 1000; // healthy pass resets the backoff ladder
+        if (bot.state !== 'polling') logger.info(`[telegram-driver] ${id} polling again (was ${bot.state})`);
+        bot.state = 'polling';
+        bot.lastOkAt = new Date().toISOString();
+        backoff = 1000; // healthy pass resets both ladders
+        conflictBackoff = CONFLICT_BACKOFF_MS;
       } catch (err) {
         if (stopped || !bot.active) return;
+        bot.state = 'error';
+        bot.lastError = { at: new Date().toISOString(), error: err.message };
         logger.warn(`[telegram-driver] poll error for ${id} — retry in ${backoff}ms`, { error: err.message });
         await sleep(backoff);
         backoff = Math.min(backoff * 2, MAX_BACKOFF_MS);
       }
     }
+  }
+
+  // Per-bot state, never tokens. Every field always present (null when none):
+  // a field that appears only when set is one a reader has to already know about.
+  function botStatus() {
+    return [...bots].map(([id, b]) => ({
+      instanceId: id,
+      state: b.state,
+      last_ok_at: b.lastOkAt,
+      last_error: b.lastError,
+      conflicts: b.conflicts,
+      active: b.active,
+    }));
   }
 
   // --- Discovery: which bots we poll ----------------------------------------
@@ -273,7 +305,6 @@ export async function start({ publish, dataRoot, stateDir, apiBase, outboundPort
         if (identity?.chassis !== 'claude-code-channel') continue;
         const token = await readToken(path.join(instancesDir, id));
         if (!token) continue;
-        if (banned.has(id)) continue;          // 409'd — dead for this process
         if (openfangActive(id)) {              // double-poll guard
           if (bots.has(id)) logger.info(`[telegram-driver] openfang@${id} now active — yielding the bot`);
           continue;
@@ -285,7 +316,8 @@ export async function start({ publish, dataRoot, stateDir, apiBase, outboundPort
         } else {
           const { offset, chats } = await loadState(id);
           if (bots.has(id)) continue; // re-check after await — never spawn a second loop
-          const bot = { token, offset, chats: new Set(chats), active: true };
+          const bot = { token, offset, chats: new Set(chats), active: true,
+                        state: 'starting', lastOkAt: null, lastError: null, conflicts: 0 };
           for (const c of chats) chatToInstance.set(c, id);
           bots.set(id, bot);
           logger.info(`[telegram-driver] polling bot for ${id}`, { offset });
@@ -331,6 +363,11 @@ export async function start({ publish, dataRoot, stateDir, apiBase, outboundPort
       res.writeHead(code, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(obj));
     };
+    if (req.method === 'GET' && req.url === '/health') {
+      // Loopback only (the server binds 127.0.0.1). Silence in the log cannot tell
+      // 'healthy' from 'dead'; this can.
+      return answer(200, { ok: true, driver: 'telegram', bots: botStatus() });
+    }
     if (req.method !== 'POST' || req.url !== '/outbound') return answer(404, { ok: false, error: 'not found' });
     let raw = '';
     req.on('data', (c) => { raw += c; });
@@ -397,12 +434,20 @@ export async function start({ publish, dataRoot, stateDir, apiBase, outboundPort
     logger.error('[telegram-driver] discovery error', { error: err.message })), DISCOVERY_INTERVAL_MS);
   timer.unref?.();
 
+  const statusTimer = setInterval(() => {
+    const st = botStatus();
+    const summary = st.map((b) => `${b.instanceId}=${b.state}`).join(' ') || '(no bots)';
+    logger.info(`[telegram-driver] status: ${st.length} bot(s): ${summary}`);
+  }, STATUS_EVERY_MS);
+  statusTimer.unref?.();
+
   logger.info(`[telegram-driver] started — ${bots.size} bot(s) polling, outbound on 127.0.0.1:${outboundPort}`);
 
   return {
     async stop() {
       stopped = true;
       clearInterval(timer);
+      clearInterval(statusTimer);
       for (const bot of bots.values()) bot.active = false;
       await new Promise((r) => server.close(r));
       await saveChain; // let the last offset write land
