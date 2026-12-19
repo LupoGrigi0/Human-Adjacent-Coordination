@@ -20,10 +20,15 @@ certfiles:
   - /home/ejabberd/conf/server.pem
 
 listen:
-  # XMPP client port - LOCALHOST ONLY
-  # External clients cannot connect directly
+  # XMPP client port - HOST LOOPBACK + PRIVATE DOCKER NETWORK ONLY
+  # External clients cannot connect directly.
+  # 0.0.0.0 here is INSIDE the container: docker-compose publishes 5222 to the HOST's
+  # 127.0.0.1 only ("127.0.0.1:5222:5222"), plus the private coordination_network. Binding the
+  # container's own loopback (the 2025-12 setting) made the published port dead: docker-proxy
+  # forwards to the container's eth0, where nothing listened. The hub's MAM archive reader needs
+  # this port (Messenger, 2026-12-19; Lupo approved). Never publish 5222 beyond 127.0.0.1.
   - port: 5222
-    ip: "127.0.0.1"
+    ip: "0.0.0.0"
     module: ejabberd_c2s
     max_stanza_size: 65536
     starttls_required: true
