@@ -360,9 +360,8 @@ export async function listMyMessages(params) {
         hint: 'this is NOT "no mail" — the room vanished or is transiently unavailable. Retry; do not treat as empty.'
       };
     }
-    const history = hist.history;
-
-    const allMessages = parseRoomHistory(history);
+    // Archive path: messages already parsed. Legacy path: ejabberdctl text.
+    const allMessages = hist.messages ?? parseRoomHistory(hist.history);
     const readSet = await getReadMessages(instanceId);
 
     // Filter to unread
@@ -564,9 +563,8 @@ export async function doIHaveNewMessages(params) {
         hint: 'this is NOT "no mail" — the room vanished or is transiently unavailable. Retry; do not treat as empty.'
       };
     }
-    const history = hist.history;
-
-    const allMessages = parseRoomHistory(history);
+    // Archive path: messages already parsed. Legacy path: ejabberdctl text.
+    const allMessages = hist.messages ?? parseRoomHistory(hist.history);
     const readSet = await getReadMessages(instanceId);
     const unread = allMessages.filter(m => !readSet.has(m.id));
 
@@ -682,9 +680,8 @@ export async function listProjectMessages(params) {
         hint: 'this is NOT "no mail" — the room vanished or is transiently unavailable. Retry; do not treat as empty.'
       };
     }
-    const history = hist.history;
-
-    const allMessages = parseRoomHistory(history);
+    // Archive path: messages already parsed. Legacy path: ejabberdctl text.
+    const allMessages = hist.messages ?? parseRoomHistory(hist.history);
     const readSet = await getReadMessages(instanceId);
     const unread = allMessages.filter(m => !readSet.has(m.id));
 

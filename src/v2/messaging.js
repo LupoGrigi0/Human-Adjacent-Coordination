@@ -16,6 +16,7 @@
  */
 
 import { exec, execFile } from 'child_process';
+import { mamReaderEnabled, roomArchive } from './mam-reader.js';
 import { promisify } from 'util';
 import { logger } from '../logger.js';
 import { lookupIdentity } from './identity.js';
@@ -625,6 +626,11 @@ export async function ensureRoom(roomName) {
 export async function readRoomHistory(roomName) {
   const room = sanitizeIdentifier(roomName);
   if (!room) return { ok: false, error: 'invalid room name' };
+  // The archive path (HACS_MAM_READER=1) returns parsed {messages} from the MAM archive, the
+  // WHOLE history. The legacy path below returns ejabberdctl text from the live window, which is
+  // capped at the last 20 lines. See mam-reader.js. No fallback between them: if the archive
+  // can't be read, that's an error, not a quiet retreat to the 20-line window.
+  if (mamReaderEnabled()) return roomArchive().read(room);
   try {
     const history = await ejabberdctl(
       `get_room_history "${room}" "${XMPP_CONFIG.conference}"`,
@@ -1105,6 +1111,19 @@ export async function friendlySendMessage(params) {
  * @param {string} xml - The XML stanza
  * @returns {Object|null} - Parsed message or null if invalid
  */
+/**
+ * Split ejabberdctl get_room_history text into parsed messages (the legacy live-window path).
+ * @param {string} history
+ * @returns {Array<{id, from, subject, body, timestamp}>}
+ */
+export function splitRoomHistory(history) {
+  if (!history || !history.trim()) return [];
+  return history.split(/(?=^\d{4}-\d{2}-\d{2}T[^\t]*\t<message)/m)
+    .filter((raw) => raw.trim())
+    .map((raw) => parseMessageXML(raw))
+    .filter(Boolean);
+}
+
 export function parseMessageXML(xml) {
   try {
     // Extract stanza ID (message ID)
@@ -1480,31 +1499,16 @@ export async function getMessages(params = {}) {
     const rooms = room ? [room] : await getInstanceRooms(instanceId);
     const allMessages = [];
 
-    // Query each room for history
+    // Query each room for history, through readRoomHistory (archive or legacy window). A room
+    // that can't be read is NAMED in the response (rooms_unreadable), not swallowed: this loop
+    // used to catch everything as "room might not exist, that's fine", which is could-not-look
+    // reported as nothing-there.
+    const roomsUnreadable = [];
     for (const roomName of rooms) {
-      try {
-        const history = await ejabberdctl(
-          `get_room_history "${sanitizeIdentifier(roomName)}" "${XMPP_CONFIG.conference}"`
-        );
-
-        if (history && history.trim()) {
-          // Split by message boundaries (timestamp at line start + tab + <message)
-          const rawMessages = history.split(/(?=^\d{4}-\d{2}-\d{2}T[^\t]*\t<message)/m);
-
-          for (const rawMsg of rawMessages) {
-            if (!rawMsg.trim()) continue;
-            const parsed = parseMessageXML(rawMsg);
-            if (parsed) {
-              allMessages.push({
-                ...parsed,
-                room: roomName
-              });
-            }
-          }
-        }
-      } catch (e) {
-        // Room might not exist or be empty, that's fine
-      }
+      const hist = await readRoomHistory(roomName);
+      if (!hist.ok) { roomsUnreadable.push({ room: roomName, error: hist.error }); continue; }
+      const parsedList = hist.messages ?? splitRoomHistory(hist.history);
+      for (const parsed of parsedList) allMessages.push({ ...parsed, room: roomName });
     }
 
     // Sort by timestamp (newest first)
@@ -1535,12 +1539,28 @@ export async function getMessages(params = {}) {
       timestamp: m.timestamp
     }));
 
+    // Every room unreadable = could not look at all: an error, never an empty success.
+    if (rooms.length > 0 && roomsUnreadable.length === rooms.length) {
+      return {
+        success: false,
+        error: 'no room could be read',
+        reason: 'history_unavailable',
+        rooms_unreadable: roomsUnreadable,
+        hint: 'this is NOT "no messages". Retry; do not treat as empty.'
+      };
+    }
+
     return {
       success: true,
       messages,
       total_available: allMessages.length,
       has_more: startIndex + limit < allMessages.length,
-      rooms_checked: rooms
+      rooms_checked: rooms,
+      // Always present, so a caller can't miss a room it didn't hear from.
+      rooms_unreadable: roomsUnreadable,
+      // 'archive' = the whole history. 'live-window' = ejabberd's last ~20 lines per room, so
+      // has_more:false there means "nothing more IN THE WINDOW", not "nothing more".
+      history_source: mamReaderEnabled() ? 'archive' : 'live-window'
     };
 
   } catch (error) {
@@ -1684,35 +1704,25 @@ export async function getMessage(params = {}) {
       rooms = await getAllKnownRooms();
     }
 
-    // Helper to search a list of rooms for the message
+    // Helper to search a list of rooms for the message, through readRoomHistory (archive or
+    // legacy window). Rooms that can't be read are remembered, so "not found" can say whether it
+    // really looked everywhere.
+    const unreadableRooms = [];
     const searchRooms = async (roomList) => {
       for (const roomName of roomList) {
-        try {
-          const history = await ejabberdctl(
-            `get_room_history "${sanitizeIdentifier(roomName)}" "${XMPP_CONFIG.conference}"`
-          );
-
-          if (history && history.includes(id)) {
-            // Found the room with this message, parse it
-            const rawMessages = history.split(/(?=^\d{4}-\d{2}-\d{2}T[^\t]*\t<message)/m);
-
-            for (const rawMsg of rawMessages) {
-              if (!rawMsg.includes(id)) continue;
-              const parsed = parseMessageXML(rawMsg);
-              if (parsed && parsed.id === id) {
-                // Return just the body (every token is precious!)
-                return {
-                  success: true,
-                  body: parsed.body,
-                  from: parsed.from,
-                  subject: parsed.subject,
-                  timestamp: parsed.timestamp
-                };
-              }
-            }
-          }
-        } catch (e) {
-          // Continue to next room
+        const hist = await readRoomHistory(roomName);
+        if (!hist.ok) { unreadableRooms.push(roomName); continue; }
+        const parsedList = hist.messages ?? splitRoomHistory(hist.history);
+        const parsed = parsedList.find((m) => m.id === id);
+        if (parsed) {
+          // Return just the body (every token is precious!)
+          return {
+            success: true,
+            body: parsed.body,
+            from: parsed.from,
+            subject: parsed.subject,
+            timestamp: parsed.timestamp
+          };
         }
       }
       return null;
@@ -1732,7 +1742,15 @@ export async function getMessage(params = {}) {
       }
     }
 
-    return { success: false, error: 'Message not found' };
+    // "Not found" is only an answer if every room was actually read; otherwise say we couldn't
+    // look. In the legacy live-window mode, "not found" can also mean the message aged out of the
+    // last ~20 lines. Say so.
+    return {
+      success: false,
+      error: unreadableRooms.length ? 'Message not found in the rooms that could be read' : 'Message not found',
+      rooms_unreadable: unreadableRooms,
+      history_source: mamReaderEnabled() ? 'archive' : 'live-window'
+    };
 
   } catch (error) {
     await logger.error('getMessage failed', { error: error.message, params });
