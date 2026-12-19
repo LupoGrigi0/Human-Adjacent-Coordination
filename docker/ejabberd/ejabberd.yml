@@ -10,6 +10,15 @@ hosts:
 
 loglevel: warning
 
+# TLS certificate for c2s STARTTLS. The c2s listener below has had starttls_required: true
+# since the 2025-12-05 hardening, but NO certfiles, so the server offered no certificate and
+# STARTTLS was impossible for every client ("no peer certificate available", measured by
+# Bastion from inside the container, 2026-12-19). Invisible until now because everything
+# reaches ejabberd via ejabberdctl, never c2s. The MAM archive reader is the first c2s user.
+# Exposure is UNCHANGED: c2s stays 127.0.0.1-only inside the container.
+certfiles:
+  - /home/ejabberd/conf/server.pem
+
 listen:
   # XMPP client port - LOCALHOST ONLY
   # External clients cannot connect directly
