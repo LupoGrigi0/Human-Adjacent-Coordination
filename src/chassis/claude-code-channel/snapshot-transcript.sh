@@ -37,6 +37,15 @@ if [[ ! -d .git ]]; then
   fi
 fi
 
+# Deltas for big transcripts (Axiom, 2026-12-19): git stores any blob over
+# core.bigFileThreshold (default 512 MiB) WHOLE, never as a delta. A transcript
+# past that size cost a full ~340 MB per snapshot on disk (6.4 GiB for one mind).
+# Set on every run, not only at init, so existing archives pick it up; it is a
+# config change, cheap, and takes effect at the next pack. Measured on git 2.x;
+# re-measure if a git upgrade changes the default.
+git config core.bigFileThreshold 2g
+git config pack.windowMemory 512m   # bound memory if a repack ever runs
+
 shopt -s nullglob
 for f in "$CLAUDE_PROJECTS"/*/*.jsonl; do
   # namespace by project-dir slug to avoid cross-project collisions.
