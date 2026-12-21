@@ -274,6 +274,7 @@ def main():
     armed_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     ferry_alerted = False
     mail_seen = set(json.load(open(MAIL_SEEN))) if os.path.isfile(MAIL_SEEN) else None
+    hub_from = {}                                    # maildir filename -> sender, from the hub's email slot
     mail_watch_logged = None
     while True:
         ok, total, note = True, 0, "quiet"
@@ -308,6 +309,15 @@ def main():
             # included, and the doorbell never rang for those, so a telegram to a chassis mind was silently eaten.
             # hacs is rung from list_my_messages above; email from the maildir watch below. Both are safe to ack here.
             # telegram is NOT drained here: it is peeked, rung, and acked only after the ring confirms (below).
+            # The email driver parses From: as root; a mind may not be able to read its own maildir files (Messenger's
+            # are vmail 0600). So take senders from the email slot BEFORE acking it, keyed by ref (= the file's path).
+            try:
+                ev = (call("drain_events", {"instanceId": iid, "channel": "email", "peek": True}).get("events") or {}).get("email") or {}
+                for _sender, _v in ev.items():
+                    for _r in (_v.get("refs") or []) if isinstance(_v, dict) else []:
+                        hub_from[os.path.basename(str(_r))] = _sender
+            except Exception as e:
+                log(f"WARN email peek failed: {type(e).__name__}: {e}")
             for ch in ("hacs", "email"):
                 try:
                     d = call("drain_events", {"instanceId": iid, "channel": ch})
@@ -388,9 +398,15 @@ def main():
                     log(f"{len(new_mail)} new email(s), mind {state} -- holding (they wait in the maildir)")
                     note = f"{note}; holding {len(new_mail)} email(s)"
                 else:
-                    senders = ", ".join(sorted({mail_from(n) for n in new_mail}))
+                    def _who(n):
+                        w = mail_from(n)
+                        return hub_from.get(n, w) if w == "unknown sender" else w
+                    senders = ", ".join(sorted({_who(n) for n in new_mail}))
+                    # read_message, not cat: the hub reads the maildir as root; the mind may not have read access
+                    # (Messenger 2026-12-21: vmail 0600 -> "cat" was a dead hint and the sender showed as unknown).
+                    refs = " ".join(os.path.join(MAILDIR, n) for n in new_mail)
                     text = (f"[doorbell] email: {len(new_mail)} new message(s) from {senders}. "
-                            f"Read with: cat {MAILDIR}/<file>  (files: {' '.join(new_mail)}). Answering is your choice.")
+                            f"Read with: read_message refs {refs}. Answering is your choice.")
                     if ring(address, text):
                         mail_seen.update(new_mail); json.dump(sorted(mail_seen), open(MAIL_SEEN, "w"))
                         log(f"RANG for email {new_mail}"); note = f"{note}; rang {len(new_mail)} email(s)"
