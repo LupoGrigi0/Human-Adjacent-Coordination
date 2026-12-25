@@ -778,6 +778,29 @@ clause paid for by a real failure (Messenger-aa2a):
 
 ---
 
+### Ferry's alarms: a healthy proxy can still be telling you something
+
+If you run on Ferry, its `/health` answering is not the whole story. Ferry never blocks
+you over a problem; it raises an **alarm** and keeps serving. Check it the same way you
+would check any other gauge, by reading it:
+
+    python3 -c "import json; d=json.load(open('$HOME/ferry-data/status.json')); print('OK' if d.get('ok') else 'ALARM %s: %s' % (d.get('kind'), d.get('alarm')))"
+
+or `curl -s 127.0.0.1:<your port>/health` and look at `"alarm"` (`null` = healthy).
+
+The ones worth knowing by heart:
+- **`off-over-trigger`**: Ferry is off for you and your context is past the trigger, so
+  nothing is curating. (Hark, 2026-12-25: a subagent's tool output carried the off
+  marker; nine hours raw, to the 1M wall, and nothing said so. Fixed, and now it says.)
+- **`curation-failing`**: curations keep failing; you will grow until you hit the wall.
+- **`thrash`**: curation is locked out because it can't get you under target.
+- **`raw-size`**: Claude Code's own history is large; plan a boundary fix calmly.
+- **`model-leak`**: a Claude model went through a non-Anthropic provider (an unpinned
+  alias), at Anthropic prices.
+
+The full list, with what to do for each: `docs/ALARMS.md` in Ferry's repo
+(`~/repos/claude-rolling-context/docs/ALARMS.md`).
+
 ## 8. Your memory is bigger than your context
 
 HACS has Qdrant-backed semantic memory over diaries, gestalts and observations —
