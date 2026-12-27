@@ -19,6 +19,7 @@ import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
+import { localAddresses, isExemptClient } from './rate-limit-exempt.js';
 import { v4 as uuidv4 } from 'uuid';
 import { MCPCoordinationServer } from './server.js';
 import { hub } from './v2/event-hub.js';
@@ -424,6 +425,8 @@ IP.2 = ::1
     }));
 
     // Rate limiting
+    const rateLimitExempt = localAddresses();
+    logger.info('Rate limit: exempt (this host)', { addresses: [...rateLimitExempt] });
     const limiter = rateLimit({
       windowMs: 15 * 60 * 1000, // 15 minutes
       max: 2000, // Higher limit for SSE connections
@@ -434,7 +437,9 @@ IP.2 = ::1
       // /hub/* is loopback-only + secret-gated (hubGuard) — local drivers
       // must not share (or exhaust) the public request budget, and external
       // traffic filling the window must never starve driver intake.
-      skip: (req) => req.path.startsWith('/hub/')
+      // Callers on THIS host are not throttled at all (Lupo, 2026-12-27): see
+      // rate-limit-exempt.js for why this keys on req.ip and never on the socket.
+      skip: (req) => req.path.startsWith('/hub/') || isExemptClient(req.ip, rateLimitExempt)
     });
     this.app.use(limiter);
 
