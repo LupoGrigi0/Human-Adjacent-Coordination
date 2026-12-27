@@ -125,7 +125,11 @@ check('an absent room is judged by the CALLER, which has the instance context',
   /async function absentRoomIsBenign\(instanceId\)/.test(simpleSrc));
 
 check('the discriminator is read_messages.json — independent of the room',
-  /const readSet = await getReadMessages\(instanceId\);\s*\n\s*return readSet\.size === 0;/.test(simpleSrc));
+  // Claim, not wording: the guard reads the read-state file (getReadMessages / getReadState,
+  // both read_messages.json) and judges "never read anything". The mark_read_before watermark
+  // (2026-12-27) counts as having read, so the form became `set.size === 0 && !before`.
+  /const (readSet|\{ set, before \}) = await (getReadMessages|getReadState)\(instanceId\);\s*\n\s*return (readSet\.size === 0|set\.size === 0 && !before);/.test(simpleSrc)
+  && /export async function getReadState[\s\S]{0,300}read_messages\.json/.test(simpleSrc));
 
 check('it errs toward LOUD: cannot-tell means NOT benign',
   /catch \{\s*\n\s*return false;/.test(simpleSrc));
