@@ -183,6 +183,18 @@ export function createRoomArchive(transport, { maxPages = 1000 } = {}) {
   };
 }
 
+/**
+ * Read a room; if the archive answers 'forbidden', run grant(room) and retry ONCE.
+ * Pure orchestration (read/grant/onForbidden injected) so it's testable without ejabberd.
+ */
+export async function readWithGrant(room, read, grant, onForbidden = () => {}) {
+  const first = await read(room);
+  if (first.ok || !/forbidden/i.test(first.error || '')) return first;
+  await onForbidden();
+  if (!(await grant(room))) return first;
+  return read(room);
+}
+
 let shared = null;
 /** The hub's single archive reader (lazy). */
 export function roomArchive() {

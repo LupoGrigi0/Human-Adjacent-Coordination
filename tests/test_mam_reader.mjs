@@ -10,7 +10,7 @@
 // must produce the SAME id/from/subject/body/timestamp as the legacy text path for the same
 // message, or every mind's history would reappear as unread.
 import { xml } from '@xmpp/client';
-import { mamResultToMessage, createRoomArchive } from '../src/v2/mam-reader.js';
+import { mamResultToMessage, createRoomArchive, readWithGrant } from '../src/v2/mam-reader.js';
 import { parseMessageXML } from '../src/v2/messaging.js';
 
 let fail = 0;
@@ -102,6 +102,32 @@ function fakeTransport(total) {
   const timeout = createRoomArchive({ queryPage: async () => { const e = new Error('timeout'); e.name = 'TimeoutError'; throw e; } });
   const c = await timeout.read('table-pub');
   check(c.ok === false, 'a query timeout is ok:false, not an empty room');
+}
+
+
+// ── 5. Forbidden → grant member → retry once (members_only rooms; Lodestone, 2026-12-26) ──
+{
+  let granted = 0, reads = 0;
+  const ok = { ok: true, existed: true, messages: [{ id: '1' }] };
+  const forbidden = { ok: false, error: 'mam(personality-lodestone): forbidden' };
+  let r = await readWithGrant('personality-lodestone', async () => (reads++ === 0 ? forbidden : ok), async () => { granted++; return true; });
+  check(r.ok && granted === 1 && reads === 2, `forbidden → grant once → retry succeeds (grants=${granted}, reads=${reads})`);
+
+  granted = 0; reads = 0;
+  r = await readWithGrant('x', async () => { reads++; return forbidden; }, async () => { granted++; return false; });
+  check(!r.ok && /forbidden/.test(r.error) && granted === 1 && reads === 1, 'grant fails → the ORIGINAL forbidden error stands, no retry loop');
+
+  granted = 0; reads = 0;
+  r = await readWithGrant('x', async () => { reads++; return forbidden; }, async () => { granted++; return true; });
+  check(!r.ok && granted === 1 && reads === 2, 'still forbidden after a grant → error returned, exactly one retry (no loop)');
+
+  granted = 0;
+  r = await readWithGrant('x', async () => ({ ok: false, error: 'mam(x): ECONNREFUSED' }), async () => { granted++; return true; });
+  check(!r.ok && granted === 0, 'a non-forbidden error never triggers a grant');
+
+  granted = 0;
+  r = await readWithGrant('x', async () => ok, async () => { granted++; return true; });
+  check(r.ok && granted === 0, 'a readable room is never granted anything');
 }
 
 console.log(fail ? `\n${fail} FAILED` : '\nOK — the archive reader reads everything, matches legacy ids exactly, and never reports could-not-look as empty.');

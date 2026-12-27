@@ -16,7 +16,7 @@
  */
 
 import { exec, execFile } from 'child_process';
-import { mamReaderEnabled, roomArchive } from './mam-reader.js';
+import { mamReaderEnabled, roomArchive, readWithGrant } from './mam-reader.js';
 import { promisify } from 'util';
 import { logger } from '../logger.js';
 import { lookupIdentity } from './identity.js';
@@ -553,6 +553,25 @@ export function classifyCreateRoom({ stdout, stderr, error } = {}) {
  * @throws if the room's existence could not be established — callers MUST NOT
  *         proceed to write into a room we cannot confirm.
  */
+/**
+ * Make the archive reader (hacs-reader) a MEMBER of a room so it can read the room's MAM archive.
+ * Members-only rooms answer the reader 'forbidden' otherwise: Lodestone, Lantern and Bastion
+ * couldn't read their inboxes from 2026-12-26 22:36Z until Bastion granted 14 rooms by hand.
+ * Called when a room is created, and when a read is refused (see readRoomHistory), so older,
+ * dormant and test rooms heal on first use. Returns true/false; never throws.
+ */
+export async function grantArchiveReader(room) {
+  const [user, host] = (process.env.HACS_MAM_JID || 'hacs-reader@smoothcurves.nexus').split('@');
+  try {
+    await ejabberdctl(`set_room_affiliation "${room}" "${XMPP_CONFIG.conference}" "${user}" "${host}" member`);
+    await logger.info('archive reader granted member', { room });
+    return true;
+  } catch (error) {
+    await logger.error('could not grant the archive reader member', { room, error: error.message });
+    return false;
+  }
+}
+
 export async function ensureRoom(roomName) {
   // SECURITY: Use sanitizeIdentifier for consistent sanitization
   const room = sanitizeIdentifier(roomName);
@@ -572,7 +591,13 @@ export async function ensureRoom(roomName) {
     detail = error.message;
   }
 
-  if (verdict === 'created') return { room, jid, created: true };
+  if (verdict === 'created') {
+    // A new room is members_only by default, and the archive reader must be able to read it.
+    // Grant it member, the least privilege that works (Bastion, 2026-12-27: not service admin,
+    // which would make a read-only account an owner of every room). Never fatal to creation.
+    await grantArchiveReader(room);
+    return { room, jid, created: true };
+  }
   if (verdict === 'existed') return { room, jid, existed: true };
 
   if (verdict === 'unknown') {
@@ -630,7 +655,12 @@ export async function readRoomHistory(roomName) {
   // WHOLE history. The legacy path below returns ejabberdctl text from the live window, which is
   // capped at the last 20 lines. See mam-reader.js. No fallback between them: if the archive
   // can't be read, that's an error, not a quiet retreat to the 20-line window.
-  if (mamReaderEnabled()) return roomArchive().read(room);
+  if (mamReaderEnabled()) {
+    // Refused because the reader isn't a member (a members_only room it was never granted):
+    // grant and retry ONCE. If the grant fails, the original error stands. See readWithGrant.
+    return readWithGrant(room, (r) => roomArchive().read(r), grantArchiveReader,
+      () => logger.error('archive reader forbidden — granting member and retrying once', { room }));
+  }
   try {
     const history = await ejabberdctl(
       `get_room_history "${room}" "${XMPP_CONFIG.conference}"`,
