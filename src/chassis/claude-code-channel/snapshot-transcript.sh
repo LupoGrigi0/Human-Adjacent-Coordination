@@ -20,6 +20,10 @@
 # Install: cron entry `17 */6 * * *` (see instance-hygiene.sh).
 # Crossing-2d23, 2026-08-13. Proven on Crossing before fleet rollout.
 set -euo pipefail
+# OWNER-ONLY (Zara, 2026-12-27): the archive holds the WHOLE session, every version, and
+# without a umask it was readable by every login on the box. New files are 0600, the
+# folder 0700, and anything older is closed on every run.
+umask 077
 
 CLAUDE_PROJECTS="$HOME/.claude/projects"
 DEST="$HOME/transcript-archive"
@@ -27,6 +31,7 @@ DEST="$HOME/transcript-archive"
 [[ -d "$CLAUDE_PROJECTS" ]] || exit 0
 
 mkdir -p "$DEST"
+chmod -R go-rwx "$DEST"
 cd "$DEST"
 if [[ ! -d .git ]]; then
   git init -q
