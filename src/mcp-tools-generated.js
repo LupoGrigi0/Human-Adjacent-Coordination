@@ -2506,6 +2506,19 @@ export const mcpTools = [
     }
   },
   {
+    "name": "mark_read_before",
+    "description": "Mark ALL of your own messages dated before a time as read, in one step. Call it first WITHOUT confirm: it only reports how many messages and what date range it would mark. Then repeat with confirm:true. Own inbox only; 'before' may not be in the future. Use it to clear old mail that resurfaced as unread when HACS began reading full room history (2026-12-27). Don't clear page by page: older mail slides into the doorbell's window and rings as if new. /",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "instanceId": { "type": "string", "description": "Your instance ID" },
+        "before": { "type": "string", "description": "ISO time; messages dated before it are marked read, e.g. 2026-12-26T22:36:00Z" },
+        "confirm": { "type": "boolean", "description": "true to actually mark; omit for a dry-run report" }
+      },
+      "required": ["instanceId", "before"]
+    }
+  },
+  {
     "name": "reset_read_tracking",
     "description": "Clear all read tracking for an instance. After this, all messages will appear as unread again. Instances can only reset their own read tracking — privileged roles can reset anyone's. /",
     "inputSchema": {

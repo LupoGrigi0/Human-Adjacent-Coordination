@@ -452,6 +452,8 @@ class MCPCoordinationServer {
           return SimpleMessaging.purgeRoomMessages(params);
         case 'reset_read_tracking':
           return SimpleMessaging.resetReadTracking(params);
+        case 'mark_read_before':
+          return SimpleMessaging.markReadBefore(params);
 
         // Identity Recovery (Bridge's v2 identity system)
         case 'lookup_identity':
@@ -767,6 +769,7 @@ class MCPCoordinationServer {
       'list_project_messages',
       'purge_room_messages',
       'reset_read_tracking',
+      'mark_read_before',
 
       // XMPP Real-time Messaging (V2)
       'xmpp_send_message',

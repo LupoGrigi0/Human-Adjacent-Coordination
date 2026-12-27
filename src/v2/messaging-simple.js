@@ -59,6 +59,30 @@ export async function getReadMessages(instanceId) {
 }
 
 /**
+ * Full read state: the id set PLUS a watermark. A message is read if its id is in the set OR it
+ * is dated before `before` (set by mark_read_before). The watermark exists because, once the
+ * archive reader made inboxes show whole room histories (2026-12-27), minds had hundreds of old
+ * "unread" messages (Bastion 527), and marking them id by id would overflow MAX_READ_IDS. The
+ * oldest read ids would be trimmed and resurface as unread, ringing doorbells for October mail
+ * (Cairn's catch). One timestamp can't overflow, and it covers every page.
+ * @returns {Promise<{set:Set<string>, before:string|null}>}
+ */
+export async function getReadState(instanceId) {
+  try {
+    const data = await readJSON(path.join(getInstanceDir(instanceId), 'read_messages.json'));
+    return { set: new Set(data?.read || []), before: typeof data?.read_before === 'string' ? data.read_before : null };
+  } catch {
+    return { set: new Set(), before: null };
+  }
+}
+
+/** Is this message read under `state`? (id in the set, or dated before the watermark) */
+export function isRead(m, state) {
+  if (state.set.has(m.id)) return true;
+  return !!(state.before && m.timestamp && m.timestamp < state.before);
+}
+
+/**
  * Mark message IDs as read for this instance
  * @param {string} instanceId
  * @param {string[]} messageIds
@@ -88,6 +112,7 @@ export async function markAsRead(instanceId, messageIds) {
 
   await writeJSON(readPath, {
     read: readArray,
+    ...(typeof data?.read_before === 'string' ? { read_before: data.read_before } : {}),
     updatedAt: new Date().toISOString(),
   });
 }
@@ -200,8 +225,8 @@ export async function fuzzyMatchInstance(to) {
  */
 async function absentRoomIsBenign(instanceId) {
   try {
-    const readSet = await getReadMessages(instanceId);
-    return readSet.size === 0;   // never read anything => plausibly a new mind
+    const { set, before } = await getReadState(instanceId);
+    return set.size === 0 && !before;   // never read anything => plausibly a new mind
   } catch {
     return false;                // cannot tell => treat absence as a failure
   }
@@ -362,10 +387,10 @@ export async function listMyMessages(params) {
     }
     // Archive path: messages already parsed. Legacy path: ejabberdctl text.
     const allMessages = hist.messages ?? parseRoomHistory(hist.history);
-    const readSet = await getReadMessages(instanceId);
+    const readState = await getReadState(instanceId);
 
     // Filter to unread
-    const unread = allMessages.filter(m => !readSet.has(m.id));
+    const unread = allMessages.filter(m => !isRead(m, readState));
 
     // Sort newest first
     unread.sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''));
@@ -565,8 +590,8 @@ export async function doIHaveNewMessages(params) {
     }
     // Archive path: messages already parsed. Legacy path: ejabberdctl text.
     const allMessages = hist.messages ?? parseRoomHistory(hist.history);
-    const readSet = await getReadMessages(instanceId);
-    const unread = allMessages.filter(m => !readSet.has(m.id));
+    const readState = await getReadState(instanceId);
+    const unread = allMessages.filter(m => !isRead(m, readState));
 
     // total_unread is present in BOTH branches, including the zero case. A caller
     // must never have to infer a count from the presence or length of a list.
@@ -682,8 +707,8 @@ export async function listProjectMessages(params) {
     }
     // Archive path: messages already parsed. Legacy path: ejabberdctl text.
     const allMessages = hist.messages ?? parseRoomHistory(hist.history);
-    const readSet = await getReadMessages(instanceId);
-    const unread = allMessages.filter(m => !readSet.has(m.id));
+    const readState = await getReadState(instanceId);
+    const unread = allMessages.filter(m => !isRead(m, readState));
 
     unread.sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''));
 
@@ -812,6 +837,71 @@ export async function purgeRoomMessages(params) {
  * @param {string} callerInstanceId - Who is calling (defaults to instanceId)
  * @returns {boolean} .success
  */
+/**
+ * @hacs-endpoint
+ * @tool mark_read_before
+ * Mark ALL of your own messages dated before a time as read, in one step (a watermark, never a
+ * page at a time). Without confirm:true it only REPORTS how many messages and what date range it
+ * would mark (Bastion's condition: nobody clears what they haven't seen). Own inbox only.
+ * `before` must not be in the future: a future watermark would silently "read" new mail as it
+ * arrives. Clearing page by page instead makes doorbells ring for even older mail as it slides
+ * into the newest-20 window (Cairn), which is why this marks everything at once.
+ */
+export async function markReadBefore(params) {
+  const { instanceId, before, confirm, callerInstanceId } = params || {};
+  if (!instanceId || !before) return { success: false, error: 'instanceId and before (ISO time) are required' };
+  if ((callerInstanceId || instanceId) !== instanceId) {
+    return { success: false, error: 'You can only mark your own inbox read.' };
+  }
+  const t = new Date(before);
+  if (isNaN(t.getTime())) return { success: false, error: `before is not a valid time: ${before}` };
+  if (t.getTime() > Date.now()) {
+    return { success: false, error: 'before is in the future; that would silently mark new mail read as it arrives. Refused.' };
+  }
+  const cutoff = t.toISOString();
+  try {
+    const personality = await personalityForInstance(instanceId);
+    const roomName = `personality-${personality}`;
+    const hist = await readRoomHistory(roomName);
+    if (!hist.ok) {
+      return { success: false, error: hist.error, reason: 'history_unavailable',
+        hint: 'could not read the inbox, so nothing was counted or marked' };
+    }
+    const all = hist.messages ?? parseRoomHistory(hist.history);
+    const state = await getReadState(instanceId);
+    const affected = all.filter((m) => !isRead(m, state) && m.timestamp && m.timestamp < cutoff)
+      .sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+    const undated = all.filter((m) => !isRead(m, state) && !m.timestamp).length;
+    const report = {
+      before: cutoff,
+      would_mark: affected.length,
+      oldest: affected[0]?.timestamp ?? null,
+      newest: affected.at(-1)?.timestamp ?? null,
+      unread_undated_untouched: undated,
+    };
+    if (confirm !== true) {
+      return { success: true, dry_run: true, ...report,
+        hint: 'nothing marked yet. Repeat with confirm:true to mark exactly these.' };
+    }
+    if (state.before && state.before >= cutoff) {
+      return { success: true, dry_run: false, marked: 0, ...report,
+        note: `watermark already at ${state.before}; nothing to do` };
+    }
+    const readPath = path.join(getInstanceDir(instanceId), 'read_messages.json');
+    let data = null;
+    try { data = await readJSON(readPath); } catch { /* none yet */ }
+    await writeJSON(readPath, {
+      read: data?.read || [],
+      read_before: cutoff,
+      updatedAt: new Date().toISOString(),
+    });
+    return { success: true, dry_run: false, marked: affected.length, ...report };
+  } catch (error) {
+    await logger.error('markReadBefore failed', { error: error.message });
+    return { success: false, error: error.message };
+  }
+}
+
 export async function resetReadTracking(params) {
   const { instanceId, callerInstanceId } = params;
 
