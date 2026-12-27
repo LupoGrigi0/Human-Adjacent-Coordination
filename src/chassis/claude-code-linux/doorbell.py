@@ -39,6 +39,7 @@ RINGER_DIR = os.path.join(HOME, ".hacs-ringer"); os.makedirs(RINGER_DIR, exist_o
 # On by default when ~/mail/new is readable; DOORBELL_MAILDIR overrides the path, DOORBELL_MAILDIR=off disables.
 MAILDIR = os.environ.get("DOORBELL_MAILDIR") or os.path.join(HOME, "mail", "new")
 MAIL_SEEN = os.path.join(STATE, "rung-mail.json")
+MAIL_FROM = os.path.join(STATE, "mail-from.json")
 
 def log(m):
     with open(os.path.join(STATE, "doorbell.log"), "a") as f: f.write(f"[{datetime.now(timezone.utc).isoformat()}] {m}\n")
@@ -274,7 +275,10 @@ def main():
     armed_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     ferry_alerted = False
     mail_seen = set(json.load(open(MAIL_SEEN))) if os.path.isfile(MAIL_SEEN) else None
-    hub_from = {}                                    # maildir filename -> sender, from the hub's email slot
+    # maildir filename -> sender, from the hub's email slot. On disk: the slot is acked each poll, so an email held
+    # while the mind was away lost its sender when the doorbell restarted ("unknown sender", Cairn 2026-12-27).
+    try: hub_from = json.load(open(MAIL_FROM))
+    except Exception: hub_from = {}
     mail_watch_logged = None
     while True:
         ok, total, note = True, 0, "quiet"
@@ -298,7 +302,13 @@ def main():
         elif fy and not ferry_down and ferry_alerted:
             log(f"Ferry proxy back on 127.0.0.1:{fy['port']}"); ferry_alerted = False
         try:
-            msgs = call("list_my_messages", {"instanceId": iid, "limit": 20}).get("messages", [])
+            r = call("list_my_messages", {"instanceId": iid, "limit": 20})
+            # The hub answers a FAILED lookup with success:false, or with no data at all, over HTTP 200. Reading that
+            # as [] logged a quiet poll while mail waited (Hark + Zara, 2026-12-27; it hid mail from three minds).
+            # Raising lands in "poll error" below, and nothing is baselined or acked on a view we did not get.
+            if r.get("success") is not True or not isinstance(r.get("messages"), list):
+                raise RuntimeError(f"inbox could not be read: {str(r.get('error') or r)[:160]}")
+            msgs = r["messages"]
             total = len(msgs)
             ids = [m["id"] for m in msgs]
             # Return the hub's per-sender event slots to idle. list_my_messages never touches them, and the hub only
@@ -316,6 +326,9 @@ def main():
                 for _sender, _v in ev.items():
                     for _r in (_v.get("refs") or []) if isinstance(_v, dict) else []:
                         hub_from[os.path.basename(str(_r))] = _sender
+                if ev:
+                    hub_from = dict(list(hub_from.items())[-200:])
+                    json.dump(hub_from, open(MAIL_FROM, "w"))
             except Exception as e:
                 log(f"WARN email peek failed: {type(e).__name__}: {e}")
             for ch in ("hacs", "email"):
