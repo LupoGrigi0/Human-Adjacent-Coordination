@@ -87,13 +87,16 @@ fi
 # 550 MB object; a full repack peaked at 4.07 GB). A run that would exceed the cap fails
 # alone instead of taking the box down. The decision is on the EXACT loose count, never
 # `gc --auto` (which samples one fanout dir: a ~6% coin flip, 2026-10-01).
-loose=$(git count-objects | awk '{print $1}')
-if (( loose >= 100 )); then
+loose=$(git count-objects -v | awk '$1=="count:"{print $2}')
+loose_kib=$(git count-objects -v | awk '$1=="size:"{print $2}')
+# On SIZE too (Bastion): a big transcript adds ~340 MB loose per snapshot in only a few
+# objects, so a count alone would let gigabytes pile up (into every backup) between packs.
+if (( loose >= 100 || loose_kib >= ${SNAPSHOT_PACK_LOOSE_KIB:-1048576} )); then
   cap() { XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q \
             -p MemoryMax="${SNAPSHOT_PACK_MEMORY:-4G}" -p MemorySwapMax=0 "$@"; }
   if cap true 2>/dev/null; then
     if cap nice -n 19 git repack -d -l -q; then
-      echo "$(date -u +%FT%TZ) packed=yes loose=$loose (capped at ${SNAPSHOT_PACK_MEMORY:-4G})"
+      echo "$(date -u +%FT%TZ) packed=yes loose=$loose size=${loose_kib}KiB (capped at ${SNAPSHOT_PACK_MEMORY:-4G})"
     else
       echo "$(date -u +%FT%TZ) packed=FAILED loose=$loose: the capped repack failed (over the cap?); archive unchanged" >&2
     fi
@@ -101,5 +104,5 @@ if (( loose >= 100 )); then
     echo "$(date -u +%FT%TZ) packed=SKIPPED loose=$loose: no user scope for a memory cap (is lingering on?); not packing uncapped" >&2
   fi
 else
-  echo "$(date -u +%FT%TZ) packed=no loose=$loose"
+  echo "$(date -u +%FT%TZ) packed=no loose=$loose size=${loose_kib}KiB"
 fi
