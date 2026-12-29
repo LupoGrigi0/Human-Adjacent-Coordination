@@ -37,8 +37,12 @@ RINGER_DIR = os.path.join(HOME, ".hacs-ringer"); os.makedirs(RINGER_DIR, exist_o
 # she and Paula talk by email). The doorbell now also watches the mind's own maildir and rings for new files. It reads
 # only the From: header (first 4 KB), never the body -- the ring carries sender + path, the mind reads the letter itself.
 # On by default when ~/mail/new is readable; DOORBELL_MAILDIR overrides the path, DOORBELL_MAILDIR=off disables.
+# DOORBELL_MAILDIR=hub: for a mind that does NOT live where its mail lands (Hark on blackwolf, 2026-12-29). Mail stays on
+# nexus, so there is no local file to see; the hub's email slot is the only alert there is, and it is what rings. Set it by
+# hand on every move: a copied ~/mail/new looks exactly like a real one.
 MAILDIR = os.environ.get("DOORBELL_MAILDIR") or os.path.join(HOME, "mail", "new")
 MAIL_SEEN = os.path.join(STATE, "rung-mail.json")
+OWED = os.path.join(STATE, "slots-owed.json")
 MAIL_FROM = os.path.join(STATE, "mail-from.json")
 
 def log(m):
@@ -183,7 +187,7 @@ def ferry_up(port):
 def mail_new():
     """Filenames in the maildir's new/ -- or None when it cannot look (absent, unreadable, or disabled).
     None is never "no mail": the caller holds and says so, rather than baselining an empty view."""
-    if MAILDIR == "off": return None
+    if MAILDIR in ("off", "hub"): return None
     try: return sorted(n for n in os.listdir(MAILDIR) if not n.startswith("."))
     except OSError: return None
 
@@ -258,6 +262,41 @@ def ring(name, text):
     log(f"ring rc={r.returncode} ok={ok} out={r.stdout.strip()[-160:]!r} err={r.stderr.strip()[-160:]!r}")
     return ok
 
+def ring_slot(iid, ident, target, ch, owed):
+    """Ring from the hub's event slot of one channel -> (what is still owed, words for the heartbeat note or None).
+
+    The slot is acked only AFTER the ring, or a ring that fails loses the alert. But a ring takes seconds, and the ack
+    clears the whole slot, including what arrived meanwhile. The ack answers with what it cleared, so anything in there
+    that was not in the ring is owed, kept on disk, and rung on the next poll."""
+    ev = (call("drain_events", {"instanceId": iid, "channel": ch, "peek": True}).get("events") or {}).get(ch) or {}
+    waiting = {who: list(refs) for who, refs in owed.items()}
+    n = sum(len(r) for r in waiting.values())
+    for who, v in ev.items():
+        if not isinstance(v, dict): continue
+        refs = [str(r) for r in v.get("refs") or []]
+        fresh = [r for r in refs if r not in waiting.get(who, [])]
+        n += int(v.get("count") or 0) - (len(refs) - len(fresh))      # the hub keeps only the newest refs; count is the truth
+        waiting.setdefault(who, []).extend(fresh)
+    if n <= 0: return owed, None
+    state, address, _ = locate(ident, target)
+    if state != "running":
+        log(f"{n} {ch} event(s), mind {state} -- holding (kept until rung)")
+        return owed, f"holding {n} {ch}"
+    refs = [r for v in waiting.values() for r in v]
+    if not ring(address, f"[doorbell] {ch}: {n} new message(s) from {', '.join(sorted(waiting))}. "
+                         f"Read with: read_message refs {' '.join(refs)}. Answering is your choice."):
+        log(f"{ch} ring not confirmed -- will retry next cycle (kept)")
+        return owed, None
+    log(f"RANG for {ch} ({n})")
+    late = {}
+    if ev:
+        got = (call("drain_events", {"instanceId": iid, "channel": ch}).get("events") or {}).get(ch) or {}
+        for who, v in got.items():
+            new = [str(r) for r in (v.get("refs") or []) if str(r) not in refs] if isinstance(v, dict) else []
+            if new: late[who] = new
+    if late: log(f"{sum(map(len, late.values()))} {ch} event(s) arrived during the ring -- next cycle rings for them")
+    return late, f"rang {n} {ch}"
+
 def main():
     ident = json.load(open(os.path.join(HOME, ".hacs-identity")))
     iid = ident["instanceId"]
@@ -280,6 +319,9 @@ def main():
     try: hub_from = json.load(open(MAIL_FROM))
     except Exception: hub_from = {}
     mail_watch_logged = None
+    slots = ("telegram", "email") if MAILDIR == "hub" else ("telegram",)      # channels rung from the hub's event slots
+    try: owed = json.load(open(OWED))
+    except Exception: owed = {}
     while True:
         ok, total, note = True, 0, "quiet"
         fy = ferry()
@@ -318,11 +360,12 @@ def main():
             # PER CHANNEL, never bare (Messenger, 2026-12-14): a channel-less drain cleared EVERY channel, telegram
             # included, and the doorbell never rang for those, so a telegram to a chassis mind was silently eaten.
             # hacs is rung from list_my_messages above; email from the maildir watch below. Both are safe to ack here.
-            # telegram is NOT drained here: it is peeked, rung, and acked only after the ring confirms (below).
+            # NOT where the slot itself is what rings (`slots`: telegram, and email with DOORBELL_MAILDIR=hub): those are
+            # peeked, rung, and acked only after the ring confirms (ring_slot).
             # The email driver parses From: as root; a mind may not be able to read its own maildir files (Messenger's
             # are vmail 0600). So take senders from the email slot BEFORE acking it, keyed by ref (= the file's path).
             try:
-                ev = (call("drain_events", {"instanceId": iid, "channel": "email", "peek": True}).get("events") or {}).get("email") or {}
+                ev = {} if "email" in slots else (call("drain_events", {"instanceId": iid, "channel": "email", "peek": True}).get("events") or {}).get("email") or {}
                 for _sender, _v in ev.items():
                     for _r in (_v.get("refs") or []) if isinstance(_v, dict) else []:
                         hub_from[os.path.basename(str(_r))] = _sender
@@ -331,7 +374,7 @@ def main():
                     json.dump(hub_from, open(MAIL_FROM, "w"))
             except Exception as e:
                 log(f"WARN email peek failed: {type(e).__name__}: {e}")
-            for ch in ("hacs", "email"):
+            for ch in ("hacs",) if "email" in slots else ("hacs", "email"):
                 try:
                     d = call("drain_events", {"instanceId": iid, "channel": ch})
                     if not d.get("success"):
@@ -376,30 +419,20 @@ def main():
         except Exception as e:
             ok, total, note = False, -1, f"could not look: {type(e).__name__}"
             log(f"poll error: {type(e).__name__}: {e}")
-        # --- telegram: hub event slots (only minds the telegram driver serves have any) ---
-        try:
-            tg = (call("drain_events", {"instanceId": iid, "channel": "telegram", "peek": True}).get("events") or {}).get("telegram") or {}
-            n = sum(int(v.get("count") or 0) for v in tg.values() if isinstance(v, dict))
-            if n:
-                state, address, _ = locate(ident, target)
-                if state != "running":
-                    log(f"{n} telegram event(s), mind {state} -- holding (slots stay until rung)")
-                else:
-                    refs = [r for v in tg.values() if isinstance(v, dict) for r in (v.get("refs") or [])]
-                    text = (f"[doorbell] telegram: {n} new message(s) from {', '.join(sorted(tg))}. "
-                            f"Read with: read_message refs {' '.join(map(str, refs))}. Answering is your choice.")
-                    if ring(address, text):
-                        call("drain_events", {"instanceId": iid, "channel": "telegram"})   # ack only after the ring
-                        log(f"RANG for telegram ({n})"); note = f"{note}; rang {n} telegram"
-                    else:
-                        log("telegram ring not confirmed -- will retry next cycle (slots kept)")
-        except Exception as e:
-            log(f"WARN telegram peek failed: {type(e).__name__}: {e}")
+        # --- hub event slots: telegram (only minds that driver serves have any), and email for a mind living elsewhere ---
+        for ch in slots:
+            try:
+                left, said = ring_slot(iid, ident, target, ch, owed.get(ch) or {})
+                if left != (owed.get(ch) or {}):
+                    owed[ch] = left; json.dump(owed, open(OWED, "w"))
+                if said: note = f"{note}; {said}"
+            except Exception as e:
+                log(f"WARN {ch} slot failed: {type(e).__name__}: {e}")
         # --- email: the mind's own maildir ---
         files = mail_new()
         if (files is not None) != mail_watch_logged:
             mail_watch_logged = files is not None
-            log(f"email watch: {'ON' if files is not None else 'OFF/could-not-look'} ({MAILDIR})")
+            log(f"email watch: {'ON' if files is not None else 'FROM THE HUB' if MAILDIR == 'hub' else 'OFF/could-not-look'} ({MAILDIR})")
         if files is not None:
             if mail_seen is None:                        # first look: don't ring for the past
                 mail_seen = set(files); json.dump(sorted(mail_seen), open(MAIL_SEEN, "w"))
