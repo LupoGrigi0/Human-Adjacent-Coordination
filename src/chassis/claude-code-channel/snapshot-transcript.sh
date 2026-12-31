@@ -6,11 +6,15 @@
 # 30) and has lost transcripts to bugs before. The transcript is a mind's
 # source-of-truth memory; copies OUT of ~/.claude are the rollback ladder.
 #
-# Scheme: a git repo at ~/transcript-archive. jsonl is append-mostly text,
-# so git packfiles store compressed DELTAS — an idle run costs nothing (no
-# commit), an active day costs roughly the compressed size of NEW content
-# only (measured: 19MB of full states -> 2.33MiB packed). Every run that
-# sees change is a commit; restore = `git show <commit>:<file>`.
+# Scheme: a git repo at ~/transcript-archive. Every run that sees change is a commit;
+# restore = `git show <commit>:<file>`.
+#
+# WHAT IT COSTS (this header once said "an active day costs only the new content": true
+# inside ONE pack, false otherwise; Orla found it, 2026-10-03):
+#   - a loose object is a whole compressed copy of the transcript, on every changed run;
+#   - `repack -d` turns those into one more pack, and every pack holds its own full copy;
+#   - only consolidating the packs brings it down to the new content.
+# So this packs loose objects, and now and then all packs into one, always under a cap.
 # NOTHING is ever deleted and NO history-rewriting git ops are permitted
 # here — this is an archive wearing git, not a repo.
 #
@@ -63,7 +67,9 @@ git config pack.deltaCacheSize 64m
 git config gc.auto 0
 
 shopt -s nullglob
+files=0
 for f in "$CLAUDE_PROJECTS"/*/*.jsonl; do
+  files=$((files+1))
   # namespace by project-dir slug to avoid cross-project collisions.
   # NB: slugs begin with '-' (path-encoded), so every command taking one
   # needs an explicit '--' end-of-options marker. (Found by self-test.)
@@ -80,9 +86,12 @@ for f in "$CLAUDE_PROJECTS"/*/*.jsonl; do
 done
 
 git add -A
+commit=nochange
 if ! git diff --cached --quiet; then
   git commit -qm "snapshot $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  commit=$(git rev-parse --short HEAD)
 fi
+echo "$(date -u +%FT%TZ) files=$files commit=$commit"   # a run that made no snapshot must not look like one that did
 # PACK UNDER A HARD CAP, or not at all (Bastion, 2026-12-28: windowMemory does not bound a
 # 550 MB object; a full repack peaked at 4.07 GB). A run that would exceed the cap fails
 # alone instead of taking the box down. The decision is on the EXACT loose count, never
@@ -91,13 +100,16 @@ loose=$(git count-objects -v | awk '$1=="count:"{print $2}')
 loose_kib=$(git count-objects -v | awk '$1=="size:"{print $2}')
 # On SIZE too (Bastion): a big transcript adds ~340 MB loose per snapshot in only a few
 # objects, so a count alone would let gigabytes pile up (into every backup) between packs.
+cap() { XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q \
+          -p MemoryMax="${SNAPSHOT_PACK_MEMORY:-4G}" -p MemorySwapMax=0 "$@"; }
+# A killed repack leaves its half-written pack behind, as big as the memory it was killed for.
+sweep() { rm -f .git/objects/pack/tmp_* .git/objects/pack/.tmp-*; }
 if (( loose >= 100 || loose_kib >= ${SNAPSHOT_PACK_LOOSE_KIB:-1048576} )); then
-  cap() { XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q \
-            -p MemoryMax="${SNAPSHOT_PACK_MEMORY:-4G}" -p MemorySwapMax=0 "$@"; }
   if cap true 2>/dev/null; then
     if cap nice -n 19 git repack -d -l -q; then
       echo "$(date -u +%FT%TZ) packed=yes loose=$loose size=${loose_kib}KiB (capped at ${SNAPSHOT_PACK_MEMORY:-4G})"
     else
+      sweep
       echo "$(date -u +%FT%TZ) packed=FAILED loose=$loose: the capped repack failed (over the cap?); archive unchanged" >&2
     fi
   else
@@ -105,4 +117,24 @@ if (( loose >= 100 || loose_kib >= ${SNAPSHOT_PACK_LOOSE_KIB:-1048576} )); then
   fi
 else
   echo "$(date -u +%FT%TZ) packed=no loose=$loose size=${loose_kib}KiB"
+fi
+
+# ONE PACK AGAIN when they pile up (Bastion, 2026-12-31: about 335 MB each on Axiom's archive, all of
+# it in the nightly backup). Same cap. -k keeps every object, reachable or not: this is an archive.
+# Without -f: deltas already made are kept, only the packs' full copies are compared with each other.
+# If it fails (over the cap?), git leaves the old packs as they are, and it waits a day.
+packs=$(git count-objects -v | awk '$1=="packs:"{print $2}')
+failed=.git/consolidate-failed
+if (( packs > ${SNAPSHOT_MAX_PACKS:-8} )) && [[ -z "$(find "$failed" -mmin -1440 2>/dev/null)" ]]; then
+  before=$(git count-objects -v | awk '$1=="size-pack:"{print $2}')
+  if ! cap true 2>/dev/null; then
+    echo "$(date -u +%FT%TZ) consolidated=SKIPPED packs=$packs: no user scope for a memory cap; not packing uncapped" >&2
+  elif cap nice -n 19 git repack -a -d -k -q; then
+    rm -f "$failed"
+    echo "$(date -u +%FT%TZ) consolidated=yes packs=$packs size=${before}KiB -> $(git count-objects -v | awk '$1=="size-pack:"{print $2}')KiB"
+  else
+    sweep
+    touch "$failed"
+    echo "$(date -u +%FT%TZ) consolidated=FAILED packs=$packs: over the cap? Packs unchanged, next try in a day" >&2
+  fi
 fi
